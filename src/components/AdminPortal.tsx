@@ -2389,13 +2389,27 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 )}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => clearSyncError()}
-              className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 text-[10px] font-extrabold cursor-pointer shrink-0 self-end sm:self-center"
-            >
-              Tutup
-            </button>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              {syncStatus.lastError.toLowerCase().includes("supabase") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    forceSyncNow();
+                    showToast("Mencoba menyambungkan ulang ke Supabase...");
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#0666AE] hover:bg-[#05528D] text-white text-[10px] font-extrabold cursor-pointer transition shadow-xs"
+                >
+                  Coba Sambungkan Ulang Supabase
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => clearSyncError()}
+                className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 text-[10px] font-extrabold cursor-pointer"
+              >
+                Tutup
+              </button>
+            </div>
           </div>
         )}
 
@@ -6249,7 +6263,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                         Pilih Server Database Utama (Ubah Database)
                       </h5>
                       <p className="text-[10px] text-slate-500 font-medium">
-                        Gunakan Supabase baru (mode Otomatis) atau Google Cloud Firestore. Data lokal dilindungi otomatis saat menghubungkan database kosong baru.
+                        Mode default sekarang terkunci ke <strong>Hanya Supabase</strong> agar kuota harian Firestore tidak pernah terpakai otomatis. Data lokal tetap dilindungi saat menghubungkan project baru.
                       </p>
                     </div>
                     <button
@@ -6273,7 +6287,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       }`}
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Hanya Supabase</span>
+                        <span className="font-black text-[11px] text-slate-800">Hanya Supabase (Default)</span>
                         {dbPref === "supabase" && (
                           <span className="px-2 py-0.5 bg-indigo-600 text-white rounded text-[9px] font-bold">
                             DIPILIH
@@ -6281,7 +6295,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                         )}
                       </div>
                       <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Menggunakan Supabase langsung tanpa pernah pindah ke Firestore (bebas pesan kuota Firestore).
+                        Menggunakan Supabase langsung tanpa pernah pindah ke Firestore (kuota harian Firestore aman 100%).
                       </p>
                     </button>
 
@@ -6296,7 +6310,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       }`}
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Otomatis / Supabase Proxy</span>
+                        <span className="font-black text-[11px] text-slate-800">Otomatis (Fallback Firestore)</span>
                         {dbPref === "auto" && (
                           <span className="px-2 py-0.5 bg-[#0666AE] text-white rounded text-[9px] font-bold">
                             DIPILIH
@@ -6304,7 +6318,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                         )}
                       </div>
                       <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Memakai Supabase jika aktif (delta check hemat egress), dan otomatis pindah ke Firestore jika timeout.
+                        Memakai Supabase jika aktif, dan otomatis pindah ke Firestore bila Supabase timeout.
                       </p>
                     </button>
 
@@ -6327,13 +6341,13 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                         )}
                       </div>
                       <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Realtime tanpa polling berulang, cache offline permanen (IndexedDB), soal diunduh per mapel saja.
+                        Mode manual khusus jika ingin memakai Google Cloud Firestore sepenuhnya.
                       </p>
                     </button>
                   </div>
 
                   <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[10px] text-amber-900 leading-relaxed">
-                    <strong>Langkah Pindah ke Supabase Baru:</strong> (1) Buat project di supabase.com lalu klik <em>Salin Skrip SQL Supabase Baru</em> &amp; jalankan di SQL Editor Supabase; (2) Ganti secret <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_URL</code> dan <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> di panel Secrets AI Studio dan di Environment Variables Vercel; (3) Pastikan pilihan di atas berada di <strong>Otomatis / Supabase Proxy</strong>, lalu klik <strong>Simpan &amp; Migrasi Semua Data</strong>.
+                    <strong>Langkah Menggunakan Hanya Supabase:</strong> (1) Pastikan project Supabase tidak berstatus <em>Paused</em> (bila macet/timeout, buka Project Settings &rarr; General &rarr; klik <strong>Restart project</strong> di supabase.com) dan jalankan <em>Salin Skrip SQL Supabase Baru</em>; (2) Pastikan secret <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_URL</code> dan <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> sama di AI Studio Secrets &amp; Vercel Environment Variables; (3) Biarkan pilihan di <strong>Hanya Supabase (Default)</strong> lalu klik <strong>Simpan &amp; Migrasi Semua Data</strong>.
                   </div>
                 </div>
 

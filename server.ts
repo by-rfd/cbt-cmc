@@ -310,18 +310,35 @@ async function upsertInChunks(
   table: string,
   items: Array<{ id: string; payload: any }>
 ): Promise<void> {
-  const chunkSize = 200;
-  for (let i = 0; i < items.length; i += chunkSize) {
-    const slice = items.slice(i, i + chunkSize).map((item) => ({
-      id: item.id,
-      payload: item.payload,
-      updated_at: new Date().toISOString(),
-    }));
-    const { error } = await client.from(table).upsert(slice, { onConflict: "id" });
+  const MAX_ITEMS = 25;
+  const MAX_BYTES = 450_000;
+  let batch: Array<{ id: string; payload: any; updated_at: string }> = [];
+  let batchBytes = 0;
+
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const { error } = await client.from(table).upsert(batch, { onConflict: "id" });
     if (error) {
       throw new Error(`${table} upsert: ${error.message}`);
     }
+    batch = [];
+    batchBytes = 0;
+  };
+
+  for (const item of items) {
+    const row = {
+      id: item.id,
+      payload: item.payload,
+      updated_at: new Date().toISOString(),
+    };
+    const rowBytes = JSON.stringify(row).length;
+    if (batch.length > 0 && (batch.length >= MAX_ITEMS || batchBytes + rowBytes > MAX_BYTES)) {
+      await flush();
+    }
+    batch.push(row);
+    batchBytes += rowBytes;
   }
+  await flush();
 }
 
 async function deleteIdsInChunks(client: SupabaseClient, table: string, ids: string[]): Promise<void> {
@@ -387,7 +404,7 @@ async function createApp() {
           ok: false,
           host,
           keyKind,
-          message: `Koneksi Supabase gagal (${error.message}). Pastikan Project URL benar (https://xxxx.supabase.co) dan skrip tabel SQL sudah dijalankan.`,
+          message: `Koneksi Supabase gagal (${error.message}). Pastikan Project Supabase tidak berstatus Paused/Restarting di dashboard supabase.com dan skrip SQL tabel sudah dijalankan.`,
         });
       }
       return res.json({
@@ -476,6 +493,7 @@ async function createApp() {
         });
       }
 
+      const omitSoal = String(req.query.omitSoal || "") === "1";
       const keysToLoad =
         scope === "portalLogin"
           ? ["guru", "pengawas", "konfig"]
@@ -495,6 +513,10 @@ async function createApp() {
             const table = TABLE_MAP[key];
             const ver = await getTableVersion(client, table, forceFresh);
             versionsOut[key] = ver;
+
+            if (omitSoal && key === "soal") {
+              return null;
+            }
 
             if (!forceFresh && knownVersions[key] && knownVersions[key] === ver) {
               return null;
@@ -523,7 +545,7 @@ async function createApp() {
     }
   });
 
-  // Get single collection (supports ?mapelId=xxx on soal to minimize student exam egress)
+  // Get single collection (supports ?mapelId=xxx on soal and ?offset=0&limit=100 byte-safe pagination)
   app.get("/api/db/collection/:key", async (req, res) => {
     const client = supabase();
     if (!client) {
@@ -544,6 +566,36 @@ async function createApp() {
           throw new Error(`soal?mapelId: ${error.message}`);
         }
         return res.json({ ok: true, items: extractItems((data || []) as Array<{ id: string; payload: any }>) });
+      }
+
+      if (req.query.limit !== undefined || req.query.offset !== undefined) {
+        const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 100));
+        const offset = Math.max(0, Number(req.query.offset) || 0);
+        const { data, error, count } = await client
+          .from(table)
+          .select("id, payload", { count: "exact" })
+          .order("id", { ascending: true })
+          .range(offset, offset + limit - 1);
+        if (error) {
+          throw new Error(`${table} page: ${error.message}`);
+        }
+        const rawItems = extractItems((data || []) as Array<{ id: string; payload: any }>);
+        const MAX_PAGE_BYTES = 1_800_000;
+        const pageItems: any[] = [];
+        let pageBytes = 0;
+        for (const item of rawItems) {
+          const itemBytes = JSON.stringify(item).length;
+          if (pageItems.length > 0 && pageBytes + itemBytes > MAX_PAGE_BYTES) {
+            break;
+          }
+          pageItems.push(item);
+          pageBytes += itemBytes;
+        }
+        const nextOffset = offset + pageItems.length;
+        const total = count ?? null;
+        const hasMore =
+          total !== null ? nextOffset < total : rawItems.length === limit || pageItems.length < rawItems.length;
+        return res.json({ ok: true, items: pageItems, nextOffset, hasMore, total });
       }
 
       const rows = await fetchAllRows(client, table);

@@ -9,7 +9,8 @@ import {
   setSyncMode,
   syncSingleSession,
   updateLocalSessionCache,
-  loadSoalForMapel
+  loadSoalForMapel,
+  forceSyncNow
 } from "../firebaseConfig";
 import { 
   Smartphone, 
@@ -831,6 +832,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     setScreen("token-entry");
     setTokenInput("");
     setTokenError(null);
+    forceSyncNow();
   };
 
   // Verifies dynamic tokens and launches physical exam frame
@@ -839,10 +841,19 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     setTokenError(null);
     if (!selectedJadwal) return;
 
+    const cleanToken = tokenInput.trim().toUpperCase();
     // Check if the input matches any active token for this mapel
-    const matchedTokenObj = getDB.tokens().find(
-      t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === tokenInput.trim().toUpperCase()
+    let matchedTokenObj = getDB.tokens().find(
+      t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === cleanToken
     );
+
+    // If not found locally (e.g. Pengawas just rotated token seconds ago), pull fresh tokens immediately
+    if (!matchedTokenObj && cleanToken) {
+      await forceSyncNow();
+      matchedTokenObj = getDB.tokens().find(
+        t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === cleanToken
+      );
+    }
 
     // Get all mapels to display name
     const activeMapel = getDB.mapel().find(m => m.id === selectedJadwal.mapelId);

@@ -382,10 +382,10 @@ export function getPreferredProvider(): ProviderPreference {
     // ignore storage errors
   }
   const envPref = ((import.meta as any)?.env?.VITE_DB_PROVIDER || "").toString().trim().toLowerCase();
-  if (envPref === "firestore" || envPref === "supabase") {
+  if (envPref === "firestore" || envPref === "supabase" || envPref === "auto") {
     return envPref;
   }
-  return "auto";
+  return "supabase";
 }
 
 export interface SyncStatus {
@@ -493,7 +493,7 @@ function clearDocWriteInFlight(path: string, id: string) {
 function isDocWriteProtected(path: string, id: string): boolean {
   const ts = inFlightWriteTimestamps.get(`${path}::${id}`);
   if (!ts) return false;
-  if (Date.now() - ts > 8000) {
+  if (Date.now() - ts > 18000) {
     inFlightWriteTimestamps.delete(`${path}::${id}`);
     return false;
   }
@@ -606,6 +606,7 @@ function mergeScopedStudentItems(storageKey: string, remoteItems: any[], matchFn
 export function updateLocalSessionCache(session: SesiSiswa) {
   if (!session || !session.id) return;
   const cleaned = cleanPayload(session);
+  markDocWriteInFlight("sessions", cleaned.id);
   const current = storage.get<SesiSiswa[]>("sessions", []);
   const next = [...current.filter((s) => s.id !== cleaned.id), cleaned];
   storage.set("sessions", next, true);
@@ -997,7 +998,7 @@ function attachScopedFirestoreListeners() {
 }
 
 function startFirestoreEngine(options?: { readOnly?: boolean; reasonMessage?: string | null }) {
-  if (activeProvider === "supabase") return;
+  if (getPreferredProvider() === "supabase" || activeProvider === "supabase") return;
   const readOnly = Boolean(options?.readOnly);
   firestoreReadOnlyMode = readOnly;
   activeProvider = readOnly ? "firestore-readonly" : "firestore";
@@ -1196,18 +1197,26 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
           : syncMode === "guru"
           ? "guru"
           : "staff";
+      const useSeparatePagedSoal = apiScope === "staff" || apiScope === "guru";
       const requiredKeys = getRequiredKeysForMode(syncMode);
       const verParam = bypassServerCache ? "" : buildVersionQueryParam(requiredKeys);
+      const omitSoalParam = useSeparatePagedSoal ? "&omitSoal=1" : "";
       const res = await apiRequest<{
         ok: boolean;
         unchanged?: boolean;
         versions?: Record<string, string>;
         data: Record<string, any>;
-      }>(`/api/db/bootstrap?scope=${apiScope}${verParam}${freshParam}`);
+      }>(`/api/db/bootstrap?scope=${apiScope}${verParam}${omitSoalParam}${freshParam}`);
       const data = res.data || {};
       let changed = false;
 
-      if (res.unchanged) {
+      const remoteSoalVersion = res.versions?.soal;
+      const needsPagedSoal =
+        useSeparatePagedSoal &&
+        Boolean(remoteSoalVersion) &&
+        (bypassServerCache || !storage.has("soal") || clientTableVersions.soal !== remoteSoalVersion);
+
+      if (res.unchanged && !needsPagedSoal) {
         egressStats.unchangedHits++;
       }
 
@@ -1230,6 +1239,7 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
       // local cached school data, keep local cache intact so Admin can migrate/push it safely.
       const remoteHasAnyData =
         Boolean(data.konfig) ||
+        Boolean(remoteSoalVersion && !remoteSoalVersion.startsWith("0_")) ||
         arrayKeys.some((k) => Array.isArray(data[k]) && data[k].length > 0);
       const localHasSchoolData =
         storage.has("konfig") ||
@@ -1265,8 +1275,42 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
         }
       }
 
+      let soalSyncSucceeded = !needsPagedSoal;
+      if (needsPagedSoal && remoteSoalVersion) {
+        if (remoteSoalVersion.startsWith("0_")) {
+          if (mergeIncomingCollection("soal", [])) changed = true;
+          soalSyncSucceeded = true;
+        } else {
+          const pagedSoal: any[] = [];
+          let offset = 0;
+          let hasMore = true;
+          while (hasMore) {
+            const pageRes = await apiRequest<{
+              ok: boolean;
+              items: any[];
+              nextOffset?: number;
+              hasMore?: boolean;
+            }>(`/api/db/collection/soal?offset=${offset}&limit=100`);
+            const batch = Array.isArray(pageRes.items) ? pageRes.items : [];
+            pagedSoal.push(...batch);
+            hasMore = Boolean(pageRes.hasMore) && batch.length > 0;
+            offset = pageRes.nextOffset ?? offset + batch.length;
+          }
+          if (mergeIncomingCollection("soal", pagedSoal)) changed = true;
+          soalSyncSucceeded = true;
+        }
+      }
+
       if (res.versions) {
-        clientTableVersions = { ...clientTableVersions, ...res.versions };
+        const nextVersions = { ...clientTableVersions, ...res.versions };
+        if (!soalSyncSucceeded && res.versions.soal) {
+          if (clientTableVersions.soal) {
+            nextVersions.soal = clientTableVersions.soal;
+          } else {
+            delete nextVersions.soal;
+          }
+        }
+        clientTableVersions = nextVersions;
         saveClientVersions();
       }
 
@@ -1593,7 +1637,7 @@ async function syncArrayToBackend(storageKey: string, newItems: any[], prevItems
   });
 }
 
-async function syncSingleDocToBackend(storageKey: string, docId: string, data: any) {
+async function syncSingleDocToBackend(storageKey: string, docId: string, data: any): Promise<boolean> {
   if (activeProvider !== "supabase" && activeProvider !== "firestore") {
     currentSyncStatus = {
       ...currentSyncStatus,
@@ -1603,7 +1647,7 @@ async function syncSingleDocToBackend(storageKey: string, docId: string, data: a
       quotaExceeded: false,
     };
     notifySyncStatus();
-    return;
+    return false;
   }
 
   return enqueueCollectionWrite(`${storageKey}::${docId}`, async () => {
@@ -1641,6 +1685,7 @@ async function syncSingleDocToBackend(storageKey: string, docId: string, data: a
         quotaExceeded: false,
       };
       notifySyncStatus();
+      return true;
     } catch (err: any) {
       const quota = isQuotaError(err);
       const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
@@ -1654,6 +1699,7 @@ async function syncSingleDocToBackend(storageKey: string, docId: string, data: a
           : `Gagal menyimpan ke server ${providerLabel} (${storageKey}): ${err?.message || err}`,
       };
       notifySyncStatus();
+      return false;
     } finally {
       clearDocWriteInFlight(storageKey, docId);
     }
@@ -1674,8 +1720,10 @@ export async function syncSingleSession(session: SesiSiswa): Promise<void> {
     egressStats.writesDeduplicated++;
     return;
   }
-  lastSyncedSessionHashes.set(cleaned.id, comparableHash);
-  await syncSingleDocToBackend("sessions", cleaned.id, cleaned);
+  const ok = await syncSingleDocToBackend("sessions", cleaned.id, cleaned);
+  if (ok) {
+    lastSyncedSessionHashes.set(cleaned.id, comparableHash);
+  }
 }
 
 // Atomic exam result upsert: safely replaces only this student+mapel result without risking other students' results
@@ -2029,6 +2077,20 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
 
     const contentType = res.headers.get("content-type") || "";
     if (!contentType.includes("application/json")) {
+      if (getPreferredProvider() === "supabase") {
+        detachAllFirestoreListeners();
+        activeProvider = "supabase";
+        currentSyncStatus = {
+          ...currentSyncStatus,
+          cloudReady: true,
+          provider: "supabase",
+          quotaExceeded: false,
+          lastError:
+            "Endpoint server /api/db/health tidak merespons JSON. Mode Hanya-Supabase aktif (Firestore dinonaktifkan).",
+        };
+        notifySyncStatus();
+        return;
+      }
       startFirestoreEngine({ readOnly: false, reasonMessage: null });
       return;
     }
@@ -2068,7 +2130,7 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
       return;
     }
 
-    if (health.provider === "supabase" && health.configured && !health.ok) {
+    if (health.provider === "supabase" && !health.ok) {
       supabaseFallbackReason = health.message || "Timeout menghubungi server Supabase";
       if (getPreferredProvider() === "supabase") {
         detachAllFirestoreListeners();
@@ -2078,7 +2140,7 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
           cloudReady: true,
           provider: "supabase",
           quotaExceeded: false,
-          lastError: `Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} belum merespons (${supabaseFallbackReason}). Mode hanya-Supabase aktif; klik Sinkronkan Ulang setelah Supabase siap.`,
+          lastError: `Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} belum merespons (${supabaseFallbackReason}). Mode hanya-Supabase aktif; Firestore dinonaktifkan agar kuota aman.`,
         };
         notifySyncStatus();
         startSupabasePollingLoop();
@@ -2090,6 +2152,19 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
     }
 
     supabaseFallbackReason = null;
+    if (getPreferredProvider() === "supabase") {
+      detachAllFirestoreListeners();
+      activeProvider = "supabase";
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        cloudReady: true,
+        provider: "supabase",
+        quotaExceeded: false,
+        lastError: "Supabase belum terkonfigurasi. Tambahkan SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Secrets/Vercel.",
+      };
+      notifySyncStatus();
+      return;
+    }
     startFirestoreEngine({ readOnly: false, reasonMessage: null });
   } catch {
     if (retryCount < 1) {
@@ -2098,6 +2173,21 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
           probeBackendProvider(retryCount + 1);
         }
       }, 1500);
+      return;
+    }
+    if (getPreferredProvider() === "supabase") {
+      detachAllFirestoreListeners();
+      activeProvider = "supabase";
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        cloudReady: true,
+        provider: "supabase",
+        quotaExceeded: false,
+        lastError:
+          "Server Supabase belum merespons. Mode hanya-Supabase aktif (Firestore tetap nonaktif); klik Sinkronkan Ulang setelah Supabase siap.",
+      };
+      notifySyncStatus();
+      startSupabasePollingLoop();
       return;
     }
     startFirestoreEngine({ readOnly: false, reasonMessage: null });
