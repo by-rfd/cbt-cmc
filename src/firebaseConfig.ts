@@ -422,11 +422,19 @@ export function getEgressStats() {
 
 let activeProvider: BackendProvider = "unconfigured";
 let activeSupabaseHost = "";
+let supabaseFallbackReason: string | null = null;
 let syncMode: SyncMode = "portal-login";
 let activeStudentNisn = "";
 
 export function getActiveSupabaseHost(): string {
   return activeSupabaseHost;
+}
+
+function getFirestoreQuotaMessage(): string {
+  if (supabaseFallbackReason) {
+    return `Koneksi Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} sedang timeout/tidak aktif, dan database cadangan Firestore harian juga sedang penuh. Periksa status Supabase Anda di supabase.com lalu klik Sinkronkan Ulang.`;
+  }
+  return "Kuota baca/tulis harian Firestore terlampaui.";
 }
 
 let currentSyncStatus: SyncStatus = {
@@ -789,7 +797,7 @@ function subscribeCollectionListener(key: string, path: string) {
         currentSyncStatus = {
           ...currentSyncStatus,
           quotaExceeded: true,
-          lastError: "Kuota baca/tulis harian Firestore terlampaui.",
+          lastError: getFirestoreQuotaMessage(),
         };
         notifySyncStatus();
         return;
@@ -832,7 +840,7 @@ function subscribeKonfigListener() {
         currentSyncStatus = {
           ...currentSyncStatus,
           quotaExceeded: true,
-          lastError: "Kuota baca/tulis harian Firestore terlampaui.",
+          lastError: getFirestoreQuotaMessage(),
         };
         notifySyncStatus();
         return;
@@ -913,7 +921,7 @@ function attachScopedFirestoreListeners() {
           currentSyncStatus = {
             ...currentSyncStatus,
             quotaExceeded: true,
-            lastError: "Kuota baca/tulis harian Firestore terlampaui.",
+            lastError: getFirestoreQuotaMessage(),
           };
           notifySyncStatus();
           return;
@@ -961,7 +969,7 @@ function attachScopedFirestoreListeners() {
           currentSyncStatus = {
             ...currentSyncStatus,
             quotaExceeded: true,
-            lastError: "Kuota baca/tulis harian Firestore terlampaui.",
+            lastError: getFirestoreQuotaMessage(),
           };
           notifySyncStatus();
           return;
@@ -1360,6 +1368,12 @@ export async function loadSoalForMapel(mapelId: string, forceRefresh = false): P
 }
 
 export async function forceSyncNow(): Promise<boolean> {
+  if (supabaseFallbackReason && getPreferredProvider() !== "firestore") {
+    await probeBackendProvider(0);
+    if (activeProvider === "supabase") {
+      return !currentSyncStatus.lastError;
+    }
+  }
   if (activeProvider === "supabase") {
     await fetchSupabaseBootstrap(false, true);
     return !currentSyncStatus.lastError;
@@ -1452,7 +1466,7 @@ export async function forceSyncNow(): Promise<boolean> {
         ...currentSyncStatus,
         quotaExceeded: quota,
         lastError: quota
-          ? "Kuota baca/tulis harian Firestore terlampaui."
+          ? getFirestoreQuotaMessage()
           : `Gagal menyinkronkan ulang Firestore: ${err?.message || err}`,
       };
       notifySyncStatus();
@@ -2005,7 +2019,7 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
 
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
+    const timer = setTimeout(() => controller.abort(), 8500);
     let res: Response;
     try {
       res = await fetch("/api/db/health", { cache: "no-store", signal: controller.signal });
@@ -2032,11 +2046,13 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
     }
 
     if (health.provider === "firestore") {
+      supabaseFallbackReason = null;
       startFirestoreEngine({ readOnly: false, reasonMessage: null });
       return;
     }
 
     if (health.provider === "supabase" && health.configured && health.ok) {
+      supabaseFallbackReason = null;
       detachAllFirestoreListeners();
       activeProvider = "supabase";
       currentSyncStatus = {
@@ -2053,18 +2069,27 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
     }
 
     if (health.provider === "supabase" && health.configured && !health.ok) {
+      supabaseFallbackReason = health.message || "Timeout menghubungi server Supabase";
       if (getPreferredProvider() === "supabase") {
-        startFirestoreEngine({
-          readOnly: false,
-          reasonMessage: `Supabase belum aktif (${health.message || "timeout"}). Data dialihkan sementara ke Cloud Firestore.`,
-        });
+        detachAllFirestoreListeners();
+        activeProvider = "supabase";
+        currentSyncStatus = {
+          ...currentSyncStatus,
+          cloudReady: true,
+          provider: "supabase",
+          quotaExceeded: false,
+          lastError: `Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} belum merespons (${supabaseFallbackReason}). Mode hanya-Supabase aktif; klik Sinkronkan Ulang setelah Supabase siap.`,
+        };
+        notifySyncStatus();
+        startSupabasePollingLoop();
         return;
       }
       console.warn("Supabase tidak aktif, beralih penuh ke Cloud Firestore:", health.message);
-      startFirestoreEngine({ readOnly: false, reasonMessage: null });
+      startFirestoreEngine({ readOnly: false, reasonMessage: supabaseFallbackReason });
       return;
     }
 
+    supabaseFallbackReason = null;
     startFirestoreEngine({ readOnly: false, reasonMessage: null });
   } catch {
     if (retryCount < 1) {

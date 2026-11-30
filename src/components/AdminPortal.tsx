@@ -294,6 +294,8 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       showToast(
         target === "firestore"
           ? "Database aktif dialihkan ke Google Cloud Firestore (Hemat Egress & Realtime)."
+          : target === "supabase"
+          ? "Mode dikunci ke Hanya Supabase (tidak akan beralih ke Firestore)."
           : "Mode database dialihkan ke Otomatis (Supabase Proxy / Fallback Firestore)."
       );
     } catch (err: any) {
@@ -6259,7 +6261,53 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <button
+                      type="button"
+                      disabled={isSwitchingDb}
+                      onClick={() => handleSwitchDatabaseProvider("supabase")}
+                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                        dbPref === "supabase"
+                          ? "bg-indigo-50 border-indigo-500 ring-2 ring-indigo-200"
+                          : "bg-white border-slate-200 hover:border-[#0666AE]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-[11px] text-slate-800">Hanya Supabase</span>
+                        {dbPref === "supabase" && (
+                          <span className="px-2 py-0.5 bg-indigo-600 text-white rounded text-[9px] font-bold">
+                            DIPILIH
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Menggunakan Supabase langsung tanpa pernah pindah ke Firestore (bebas pesan kuota Firestore).
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSwitchingDb}
+                      onClick={() => handleSwitchDatabaseProvider("auto")}
+                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                        dbPref === "auto"
+                          ? "bg-blue-50 border-[#0666AE] ring-2 ring-blue-200"
+                          : "bg-white border-slate-200 hover:border-[#0666AE]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-[11px] text-slate-800">Otomatis / Supabase Proxy</span>
+                        {dbPref === "auto" && (
+                          <span className="px-2 py-0.5 bg-[#0666AE] text-white rounded text-[9px] font-bold">
+                            DIPILIH
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Memakai Supabase jika aktif (delta check hemat egress), dan otomatis pindah ke Firestore jika timeout.
+                      </p>
+                    </button>
+
                     <button
                       type="button"
                       disabled={isSwitchingDb}
@@ -6280,29 +6328,6 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       </div>
                       <p className="text-[10px] text-slate-500 mt-1 leading-snug">
                         Realtime tanpa polling berulang, cache offline permanen (IndexedDB), soal diunduh per mapel saja.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isSwitchingDb}
-                      onClick={() => handleSwitchDatabaseProvider("auto")}
-                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                        dbPref !== "firestore"
-                          ? "bg-blue-50 border-[#0666AE] ring-2 ring-blue-200"
-                          : "bg-white border-slate-200 hover:border-[#0666AE]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Otomatis / Supabase Proxy</span>
-                        {dbPref !== "firestore" && (
-                          <span className="px-2 py-0.5 bg-[#0666AE] text-white rounded text-[9px] font-bold">
-                            DIPILIH
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Memakai Supabase jika aktif (dengan delta check hemat egress), dan otomatis pindah ke Firestore jika timeout.
                       </p>
                     </button>
                   </div>

@@ -187,7 +187,7 @@ function getSupabaseConfig(): { client: SupabaseClient | null; configError?: str
 
   const fetchWithTimeout: typeof fetch = async (input, init) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 9000);
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
       return await fetch(input, { ...init, signal: init?.signal ?? controller.signal });
     } finally {
@@ -376,7 +376,7 @@ async function createApp() {
       const probeResult = await Promise.race([
         client.from("konfigurasi").select("id").limit(1),
         new Promise<{ error: { message: string } }>((resolve) =>
-          setTimeout(() => resolve({ error: { message: "Timeout menghubungi server Supabase (>3.5s)" } }), 3500)
+          setTimeout(() => resolve({ error: { message: "Timeout menghubungi server Supabase (>6.5s)" } }), 6500)
         ),
       ]);
       const error = probeResult?.error;
@@ -486,24 +486,30 @@ async function createApp() {
           : [...ALL_COLLECTION_KEYS];
 
       const versionsOut: Record<string, string> = {};
-      const entries = await Promise.all(
-        keysToLoad.map(async (key) => {
-          const table = TABLE_MAP[key];
-          const ver = await getTableVersion(client, table, forceFresh);
-          versionsOut[key] = ver;
+      const entries: Array<readonly [string, any] | null> = [];
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < keysToLoad.length; i += BATCH_SIZE) {
+        const batchKeys = keysToLoad.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.all(
+          batchKeys.map(async (key) => {
+            const table = TABLE_MAP[key];
+            const ver = await getTableVersion(client, table, forceFresh);
+            versionsOut[key] = ver;
 
-          if (!forceFresh && knownVersions[key] && knownVersions[key] === ver) {
-            return null;
-          }
+            if (!forceFresh && knownVersions[key] && knownVersions[key] === ver) {
+              return null;
+            }
 
-          const rows = await fetchAllRows(client, table, forceFresh);
-          if (key === "konfig") {
-            const docRow = rows.find((r) => r.id === "sekolah") || rows[0];
-            return [key, docRow ? docRow.payload : null] as const;
-          }
-          return [key, extractItems(rows)] as const;
-        })
-      );
+            const rows = await fetchAllRows(client, table, forceFresh);
+            if (key === "konfig") {
+              const docRow = rows.find((r) => r.id === "sekolah") || rows[0];
+              return [key, docRow ? docRow.payload : null] as const;
+            }
+            return [key, extractItems(rows)] as const;
+          })
+        );
+        entries.push(...batchResults);
+      }
 
       const data = Object.fromEntries(entries.filter((e): e is readonly [string, any] => e !== null));
       return res.json({
