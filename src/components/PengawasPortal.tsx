@@ -6,6 +6,10 @@ import {
   getSyncStatus,
   subscribeToSyncStatus,
   clearSyncError,
+  getBackendProvider,
+  forceSyncNow,
+  syncSingleSession,
+  setSyncMode,
   SyncStatus,
 } from "../firebaseConfig";
 import {
@@ -35,6 +39,7 @@ import {
   Search,
   Check,
   Cloud,
+  RefreshCw,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -80,8 +85,9 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(getSyncStatus());
   const [showAllTokens, setShowAllTokens] = useState(false);
 
-  // Synchronize with database observers
+  // Synchronize with database observers & activate staff sync mode
   useEffect(() => {
+    setSyncMode("staff");
     const unsub = subscribeToDB(() => {
       setDbState({
         kelas: getDB.kelas(),
@@ -102,6 +108,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
     return () => {
       unsub();
       unsubSync();
+      setSyncMode("portal-login");
     };
   }, []);
 
@@ -219,17 +226,15 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
   };
 
   const handleClearSiswaViolations = (id: string) => {
-    const current = [...getDB.sessions()];
-    const idx = current.findIndex((s) => s.id === id);
-    if (idx !== -1) {
-      current[idx] = {
-        ...current[idx],
+    const existing = getDB.sessions().find((s) => s.id === id);
+    if (existing) {
+      syncSingleSession({
+        ...existing,
         pelanggaranCount: 0,
         pelanggaranLogs: [],
         status: "Mengerjakan",
         lastUpdated: new Date().toISOString(),
-      };
-      setDB.sessions(current);
+      });
     }
   };
 
@@ -504,23 +509,55 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
             </h1>
           </div>
 
-          <div className="flex items-center gap-3 bg-slate-50 p-2 px-3 rounded-xl border border-slate-200 text-xs text-left shadow-sm w-full sm:w-auto justify-between sm:justify-start">
-            <div className="flex items-center gap-2.5">
-              <div className="shrink-0 flex items-center justify-center w-8 h-8 rounded-full bg-amber-50 border border-amber-200 text-amber-500 animate-pulse">
-                <Clock size={16} />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-slate-600">Rotasi Token</span>
-                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-mono text-[9px] font-black">
-                    {formatTimeMinutes(secondsRemaining)}
-                  </span>
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+            <div
+              className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
+                syncStatus.lastError
+                  ? "bg-rose-50 text-rose-700 border-rose-200"
+                  : syncStatus.pendingCount > 0
+                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
+              }`}
+            >
+              <Cloud size={14} className={syncStatus.pendingCount > 0 ? "animate-pulse" : ""} />
+              <span>
+                {syncStatus.pendingCount > 0
+                  ? "Menyimpan..."
+                  : getBackendProvider() === "supabase"
+                  ? "Supabase Online"
+                  : getBackendProvider() === "firestore"
+                  ? "Firestore Online"
+                  : "Menyinkronkan..."}
+              </span>
+              <button
+                type="button"
+                onClick={() => forceSyncNow()}
+                title="Refresh jadwal & monitoring terbaru"
+                className="px-2 py-0.5 rounded-lg bg-white/80 hover:bg-white border border-current/20 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw size={10} />
+                <span>Sync</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3 bg-slate-50 p-2 px-3 rounded-xl border border-slate-200 text-xs text-left shadow-sm flex-1 sm:flex-initial justify-between sm:justify-start">
+              <div className="flex items-center gap-2.5">
+                <div className="shrink-0 flex items-center justify-center w-8 h-8 rounded-full bg-amber-50 border border-amber-200 text-amber-500 animate-pulse">
+                  <Clock size={16} />
                 </div>
-                <div className="w-24 bg-slate-200 h-1 rounded-full mt-1 overflow-hidden">
-                  <div
-                    className="bg-amber-500 h-full transition-all duration-1000"
-                    style={{ width: `${timerProgress}%` }}
-                  ></div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-slate-600">Rotasi Token</span>
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-mono text-[9px] font-black">
+                      {formatTimeMinutes(secondsRemaining)}
+                    </span>
+                  </div>
+                  <div className="w-24 bg-slate-200 h-1 rounded-full mt-1 overflow-hidden">
+                    <div
+                      className="bg-amber-500 h-full transition-all duration-1000"
+                      style={{ width: `${timerProgress}%` }}
+                    ></div>
+                  </div>
                 </div>
               </div>
             </div>

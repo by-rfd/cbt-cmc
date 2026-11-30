@@ -10,6 +10,14 @@ import {
   subscribeToSyncStatus,
   clearSyncError,
   getBackendProvider,
+  forceSyncNow,
+  setSyncMode,
+  getPreferredProvider,
+  setPreferredProvider,
+  pushAllLocalDataToActiveBackend,
+  getEgressStats,
+  getActiveSupabaseHost,
+  ProviderPreference,
   SyncStatus,
 } from "../firebaseConfig";
 import {
@@ -147,8 +155,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     }, 4500);
   };
 
-  // Synchronize on observer update
+  // Synchronize on observer update & activate full staff sync mode
   useEffect(() => {
+    setSyncMode("staff");
     const unsubDB = subscribeToDB(() => {
       setDbState({
         kelas: getDB.kelas(),
@@ -172,6 +181,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     return () => {
       unsubDB();
       unsubSync();
+      setSyncMode("portal-login");
     };
   }, []);
 
@@ -267,10 +277,90 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     setOpenConfigJadwalId(jadwalId);
   };
 
-  // Firebase seeding / migration status states
+  // Firebase seeding / migration / database provider switch states
   const [isSeeding, setIsSeeding] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
   const [seedSuccess, setSeedSuccess] = useState(false);
+  const [dbPref, setDbPref] = useState<ProviderPreference>(() => getPreferredProvider());
+  const [isSwitchingDb, setIsSwitchingDb] = useState(false);
+  const [isMigratingData, setIsMigratingData] = useState(false);
+
+  const handleSwitchDatabaseProvider = async (target: ProviderPreference) => {
+    if (isSwitchingDb) return;
+    setIsSwitchingDb(true);
+    try {
+      setDbPref(target);
+      await setPreferredProvider(target);
+      showToast(
+        target === "firestore"
+          ? "Database aktif dialihkan ke Google Cloud Firestore (Hemat Egress & Realtime)."
+          : "Mode database dialihkan ke Otomatis (Supabase Proxy / Fallback Firestore)."
+      );
+    } catch (err: any) {
+      showToast(err?.message || "Gagal mengganti provider database.", "error");
+    } finally {
+      setIsSwitchingDb(false);
+    }
+  };
+
+  const handleCopySupabaseSQL = async () => {
+    const sql = [
+      "kelas",
+      "kelas_akademik",
+      "mapel",
+      "siswa",
+      "guru",
+      "pengawas",
+      "jadwal_ngawas",
+      "soal",
+      "jadwal_ujian",
+      "token_ujian",
+      "sessions",
+      "hasil_ujian",
+      "konfigurasi",
+    ]
+      .map(
+        (t) =>
+          `CREATE TABLE IF NOT EXISTS public.${t} (id TEXT PRIMARY KEY, payload JSONB NOT NULL DEFAULT '{}'::jsonb, updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW());\nALTER TABLE public.${t} ENABLE ROW LEVEL SECURITY;\nCREATE INDEX IF NOT EXISTS idx_${t}_updated ON public.${t} (updated_at DESC);`
+      )
+      .concat([
+        `GRANT USAGE ON SCHEMA public TO service_role;`,
+        `GRANT ALL ON TABLE public.kelas, public.kelas_akademik, public.mapel, public.siswa, public.guru, public.pengawas, public.jadwal_ngawas, public.soal, public.jadwal_ujian, public.token_ujian, public.sessions, public.hasil_ujian, public.konfigurasi TO service_role;`,
+        `CREATE INDEX IF NOT EXISTS idx_soal_mapel ON public.soal ((payload->>'mapelId'));`,
+        `CREATE INDEX IF NOT EXISTS idx_hasil_siswa_nisn ON public.hasil_ujian ((payload->>'siswaNisn'));`,
+      ])
+      .join("\n\n");
+    try {
+      await navigator.clipboard.writeText(sql);
+      showToast("Skrip SQL 13 tabel + indeks hemat egress disalin! Tempel di SQL Editor Supabase baru lalu klik Run.");
+    } catch {
+      showToast("Gagal menyalin otomatis. Gunakan file supabase-schema.sql di proyek.", "error");
+    }
+  };
+
+  const handleMigrateLocalDataToActiveDB = () => {
+    const totalSummary = `${dbState.siswa.length} siswa, ${dbState.soal.length} soal, ${dbState.jadwal.length} jadwal, ${dbState.hasil.length} nilai`;
+    triggerConfirm(
+      "Salin & Amankan Semua Data ke Database Aktif",
+      `Seluruh data lokal saat ini (${totalSummary}) akan dikirim dan diamankan ke database yang sedang aktif (${
+        getBackendProvider() === "supabase" ? "Supabase" : "Cloud Firestore"
+      }) tanpa menghapus data yang ada. Lanjutkan?`,
+      async () => {
+        setIsMigratingData(true);
+        try {
+          const res = await pushAllLocalDataToActiveBackend();
+          if (res.ok) {
+            showToast(`Berhasil mengamankan ${res.totalDocs} dokumen (${res.uploadedCollections} entitas) ke database aktif!`);
+          } else {
+            showToast(res.error || "Sebagian data gagal dikirim ke database.", "error");
+          }
+        } finally {
+          setIsMigratingData(false);
+        }
+      },
+      false
+    );
+  };
 
   const handleConfigureFirebaseSeeding = () => {
     triggerConfirm(
@@ -393,7 +483,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       setSecondsRemaining((prev) => {
         if (prev <= 1) {
           const st = getSyncStatus();
-          if (st.cloudReady && !st.quotaExceeded) {
+          const currentToks = getDB.tokens();
+          const allExpired = currentToks.length === 0 || currentToks.every((t) => !t.expiresAt || t.expiresAt <= Date.now());
+          if (st.cloudReady && !st.quotaExceeded && allExpired && getDB.jadwal().length > 0) {
             rotateAllTokens();
           }
           return 600;
@@ -412,19 +504,22 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
   // Auto-repair orphaned questions globally only after initial cloud load completes
   useEffect(() => {
     if (!syncStatus.cloudReady || syncStatus.quotaExceeded) return;
-    if (dbState.soal.length > 0 && dbState.mapel.length > 0 && dbState.guru.length > 0) {
+    const liveSoal = getDB.soal();
+    const liveMapel = getDB.mapel();
+    const liveGuru = getDB.guru();
+    if (liveSoal.length > 0 && liveMapel.length > 0 && liveGuru.length > 0) {
       let needsRepair = false;
-      const repairedSoals = dbState.soal.map((s) => {
-        const mapelExists = dbState.mapel.some((m) => m.id === s.mapelId);
+      const repairedSoals = liveSoal.map((s) => {
+        const mapelExists = liveMapel.some((m) => m.id === s.mapelId);
         if (!mapelExists) {
-          const teacherObj = dbState.guru.find((g) => g.id === s.guruId);
+          const teacherObj = liveGuru.find((g) => g.id === s.guruId);
           const teacherMapels = teacherObj?.mapelIds || [];
 
           let targetMapelId = "";
           if (teacherMapels.length > 0) {
             targetMapelId = teacherMapels[0];
           } else {
-            targetMapelId = dbState.mapel[0].id;
+            targetMapelId = liveMapel[0].id;
           }
 
           if (targetMapelId && s.mapelId !== targetMapelId) {
@@ -2191,9 +2286,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {isFirebaseConfigured && (
+            {(isFirebaseConfigured || getBackendProvider() === "supabase" || getBackendProvider() === "firestore") && (
               <div
-                className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 ${
+                className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
                   syncStatus.lastError
                     ? "bg-rose-50 text-rose-700 border-rose-200"
                     : syncStatus.pendingCount > 0
@@ -2207,8 +2302,24 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                     ? "Gagal Sync Cloud"
                     : syncStatus.pendingCount > 0
                     ? "Menyimpan ke Cloud..."
-                    : "Cloud Sync Aktif"}
+                    : getBackendProvider() === "supabase"
+                    ? "Supabase Sync Aktif"
+                    : getBackendProvider() === "firestore"
+                    ? "Firestore Sync Aktif"
+                    : "Menghubungkan Cloud..."}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    forceSyncNow();
+                    showToast("Menarik data terbaru dari server Cloud...");
+                  }}
+                  title="Tarik data terbaru dari server sekarang"
+                  className="ml-0.5 px-2 py-0.5 rounded-lg bg-white/80 hover:bg-white border border-current/20 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer transition"
+                >
+                  <RotateCw size={11} />
+                  <span>Sync</span>
+                </button>
               </div>
             )}
 
@@ -5930,14 +6041,19 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                             file:text-[9.5px] file:font-semibold
                             file:bg-[#0666AE]/10 file:text-[#0666AE]
                             hover:file:bg-[#0666AE]/15 cursor-pointer"
-                          onChange={(e) => {
+                          onChange={async (e) => {
                             const file = e.target.files?.[0];
                             if (file) {
-                              const reader = new FileReader();
-                              reader.onload = (evt) => {
-                                if (evt.target?.result) setSimLogoKiri(evt.target.result as string);
-                              };
-                              reader.readAsDataURL(file);
+                              try {
+                                const compressed = await compressImageFile(file, 480, 0.8, true);
+                                setSimLogoKiri(compressed);
+                              } catch {
+                                const reader = new FileReader();
+                                reader.onload = (evt) => {
+                                  if (evt.target?.result) setSimLogoKiri(evt.target.result as string);
+                                };
+                                reader.readAsDataURL(file);
+                              }
                             }
                           }}
                         />
@@ -5962,14 +6078,19 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                             file:text-[9.5px] file:font-semibold
                             file:bg-[#0666AE]/10 file:text-[#0666AE]
                             hover:file:bg-[#0666AE]/15 cursor-pointer"
-                          onChange={(e) => {
+                          onChange={async (e) => {
                             const file = e.target.files?.[0];
                             if (file) {
-                              const reader = new FileReader();
-                              reader.onload = (evt) => {
-                                if (evt.target?.result) setSimLogoKanan(evt.target.result as string);
-                              };
-                              reader.readAsDataURL(file);
+                              try {
+                                const compressed = await compressImageFile(file, 480, 0.8, true);
+                                setSimLogoKanan(compressed);
+                              } catch {
+                                const reader = new FileReader();
+                                reader.onload = (evt) => {
+                                  if (evt.target?.result) setSimLogoKanan(evt.target.result as string);
+                                };
+                                reader.readAsDataURL(file);
+                              }
                             }
                           }}
                         />
@@ -5997,14 +6118,19 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                                 file:text-[8px] file:font-semibold
                                 file:bg-[#0666AE]/10 file:text-[#0666AE]
                                 hover:file:bg-[#0666AE]/15 cursor-pointer"
-                              onChange={(e) => {
+                              onChange={async (e) => {
                                 const file = e.target.files?.[0];
                                 if (file) {
-                                  const reader = new FileReader();
-                                  reader.onload = (evt) => {
-                                    if (evt.target?.result) setSimStempel(evt.target.result as string);
-                                  };
-                                  reader.readAsDataURL(file);
+                                  try {
+                                    const compressed = await compressImageFile(file, 480, 0.8, true);
+                                    setSimStempel(compressed);
+                                  } catch {
+                                    const reader = new FileReader();
+                                    reader.onload = (evt) => {
+                                      if (evt.target?.result) setSimStempel(evt.target.result as string);
+                                    };
+                                    reader.readAsDataURL(file);
+                                  }
                                 }
                               }}
                             />
@@ -6027,14 +6153,19 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                                 file:text-[8px] file:font-semibold
                                 file:bg-[#0666AE]/10 file:text-[#0666AE]
                                 hover:file:bg-[#0666AE]/15 cursor-pointer"
-                              onChange={(e) => {
+                              onChange={async (e) => {
                                 const file = e.target.files?.[0];
                                 if (file) {
-                                  const reader = new FileReader();
-                                  reader.onload = (evt) => {
-                                    if (evt.target?.result) setSimTtd(evt.target.result as string);
-                                  };
-                                  reader.readAsDataURL(file);
+                                  try {
+                                    const compressed = await compressImageFile(file, 480, 0.8, true);
+                                    setSimTtd(compressed);
+                                  } catch {
+                                    const reader = new FileReader();
+                                    reader.onload = (evt) => {
+                                      if (evt.target?.result) setSimTtd(evt.target.result as string);
+                                    };
+                                    reader.readAsDataURL(file);
+                                  }
                                 }
                               }}
                             />
@@ -6053,56 +6184,186 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 </button>
               </form>
 
-              {/* DB Cloud Management & Backup/Restore */}
+              {/* DB Cloud Management, Provider Switcher, Data Safety & Egress Optimization */}
               <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-5 text-xs mt-6 shadow-sm">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 pb-3 border-b border-slate-200">
                   <div className="flex items-center gap-2">
                     <Database size={18} className="text-[#0666AE]" />
                     <div>
                       <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">
-                        Pusat Keamanan & Pencadangan Basis Data
+                        Pusat Basis Data, Hemat Egress & Pencadangan
                       </h4>
                       <p className="text-[10px] text-slate-500 font-medium">
                         {getBackendProvider() === "supabase"
-                          ? "Supabase PostgreSQL Terhubung & Aktif (Mode Hemat 350+ Siswa)"
-                          : "Menunggu Konfigurasi Secrets Supabase (Mode Baca Backup Aktif)"}
+                          ? `Supabase PostgreSQL Aktif${getActiveSupabaseHost() ? ` (${getActiveSupabaseHost()})` : ""} — Delta Versioning + Cache Server`
+                          : getBackendProvider() === "firestore"
+                          ? "Google Cloud Firestore Aktif (Realtime On-Demand & 0 Idle Polling)"
+                          : "Menunggu Konfigurasi Database"}
                       </p>
                     </div>
                   </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full font-black text-[10px] flex items-center gap-1.5 border ${
-                      getBackendProvider() === "supabase"
-                        ? "bg-emerald-100 text-emerald-800 border-emerald-250"
-                        : "bg-amber-100 text-amber-800 border-amber-200"
-                    }`}
-                  >
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        forceSyncNow();
+                        showToast("Memaksa sinkronisasi ulang dari server...");
+                      }}
+                      className="px-2.5 py-1 rounded-full font-bold text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCw size={11} />
+                      <span>Sinkronkan Ulang</span>
+                    </button>
                     <span
-                      className={`w-2 h-2 rounded-full ${
-                        getBackendProvider() === "supabase" ? "bg-emerald-600 animate-ping" : "bg-amber-600"
+                      className={`px-2.5 py-1 rounded-full font-black text-[10px] flex items-center gap-1.5 border ${
+                        getBackendProvider() === "supabase" || getBackendProvider() === "firestore"
+                          ? "bg-emerald-100 text-emerald-800 border-emerald-250"
+                          : "bg-amber-100 text-amber-800 border-amber-200"
                       }`}
-                    ></span>
-                    <span>
-                      {getBackendProvider() === "supabase" ? "Supabase DB: ONLINE" : "Menunggu Secrets Supabase"}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          getBackendProvider() === "supabase" || getBackendProvider() === "firestore"
+                            ? "bg-emerald-600 animate-ping"
+                            : "bg-amber-600"
+                        }`}
+                      ></span>
+                      <span>
+                        {getBackendProvider() === "supabase"
+                          ? "Supabase DB: ONLINE"
+                          : getBackendProvider() === "firestore"
+                          ? "Cloud Firestore: ONLINE"
+                          : "Menunggu Koneksi DB"}
+                      </span>
                     </span>
-                  </span>
+                  </div>
                 </div>
 
-                {/* Cloud Status Detail */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-xl border border-slate-200/80 text-[10px] font-mono">
-                  <div>
-                    <span className="text-slate-400 block font-sans font-bold">PROVIDER DATABASE</span>
-                    <span className="font-bold text-slate-800">
-                      {getBackendProvider() === "supabase" ? "Supabase PostgreSQL" : "Belum Terhubung (Fallback Baca)"}
-                    </span>
+                {/* Switch Database Provider */}
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h5 className="font-black text-slate-800 uppercase text-[11px]">
+                        Pilih Server Database Utama (Ubah Database)
+                      </h5>
+                      <p className="text-[10px] text-slate-500 font-medium">
+                        Gunakan Supabase baru (mode Otomatis) atau Google Cloud Firestore. Data lokal dilindungi otomatis saat menghubungkan database kosong baru.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleCopySupabaseSQL}
+                      className="px-3 py-1.5 bg-white hover:bg-slate-100 text-[#0666AE] border border-[#0666AE]/30 rounded-lg font-bold text-[10px] shrink-0 cursor-pointer transition shadow-xs"
+                    >
+                      Salin Skrip SQL Supabase Baru
+                    </button>
                   </div>
-                  <div>
-                    <span className="text-slate-400 block font-sans font-bold">KEAMANAN API</span>
-                    <span className="font-bold text-emerald-700">✓ RLS + SERVER PROXY (/api/db)</span>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      disabled={isSwitchingDb}
+                      onClick={() => handleSwitchDatabaseProvider("firestore")}
+                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                        dbPref === "firestore"
+                          ? "bg-emerald-50 border-emerald-500 ring-2 ring-emerald-200"
+                          : "bg-white border-slate-200 hover:border-[#0666AE]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-[11px] text-slate-800">Google Cloud Firestore</span>
+                        {dbPref === "firestore" && (
+                          <span className="px-2 py-0.5 bg-emerald-600 text-white rounded text-[9px] font-bold">
+                            DIPILIH
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Realtime tanpa polling berulang, cache offline permanen (IndexedDB), soal diunduh per mapel saja.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSwitchingDb}
+                      onClick={() => handleSwitchDatabaseProvider("auto")}
+                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                        dbPref !== "firestore"
+                          ? "bg-blue-50 border-[#0666AE] ring-2 ring-blue-200"
+                          : "bg-white border-slate-200 hover:border-[#0666AE]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-black text-[11px] text-slate-800">Otomatis / Supabase Proxy</span>
+                        {dbPref !== "firestore" && (
+                          <span className="px-2 py-0.5 bg-[#0666AE] text-white rounded text-[9px] font-bold">
+                            DIPILIH
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
+                        Memakai Supabase jika aktif (dengan delta check hemat egress), dan otomatis pindah ke Firestore jika timeout.
+                      </p>
+                    </button>
                   </div>
-                  <div>
-                    <span className="text-slate-400 block font-sans font-bold">SINKRONISASI</span>
-                    <span className="font-bold text-[#0666AE]">OPTIMASI 350+ SISWA (AKTIF)</span>
+
+                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[10px] text-amber-900 leading-relaxed">
+                    <strong>Langkah Pindah ke Supabase Baru:</strong> (1) Buat project di supabase.com lalu klik <em>Salin Skrip SQL Supabase Baru</em> &amp; jalankan di SQL Editor Supabase; (2) Ganti secret <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_URL</code> dan <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> di panel Secrets AI Studio dan di Environment Variables Vercel; (3) Pastikan pilihan di atas berada di <strong>Otomatis / Supabase Proxy</strong>, lalu klik <strong>Simpan &amp; Migrasi Semua Data</strong>.
                   </div>
+                </div>
+
+                {/* Safe Data Migration & Live Egress Metrics */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="p-4 bg-indigo-50/60 border border-indigo-200 rounded-xl space-y-2.5 text-left">
+                    <h5 className="font-black text-indigo-900 uppercase text-[11px] flex items-center gap-1.5">
+                      <Cloud size={14} className="text-indigo-600" />
+                      Keamanan & Migrasi Data ke Database Aktif
+                    </h5>
+                    <p className="text-[10px] text-slate-600 leading-relaxed">
+                      Data lokal aman tersimpan di memori perangkat ini: <strong>{dbState.siswa.length}</strong> siswa,{" "}
+                      <strong>{dbState.soal.length}</strong> soal, <strong>{dbState.jadwal.length}</strong> jadwal,{" "}
+                      <strong>{dbState.hasil.length}</strong> nilai. Klik tombol di bawah setelah pindah database agar seluruh data langsung tersimpan ke database aktif.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={isMigratingData}
+                      onClick={handleMigrateLocalDataToActiveDB}
+                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer"
+                    >
+                      <Cloud size={13} />
+                      <span>{isMigratingData ? "Menyalin Data ke Server..." : "Simpan & Migrasi Semua Data ke Database Aktif"}</span>
+                    </button>
+                  </div>
+
+                  {(() => {
+                    const stats = getEgressStats();
+                    return (
+                      <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-left">
+                        <h5 className="font-black text-slate-800 uppercase text-[11px] flex items-center gap-1.5">
+                          <ShieldCheck size={14} className="text-emerald-600" />
+                          Statistik Penghematan Egress Sesi Ini
+                        </h5>
+                        <div className="grid grid-cols-2 gap-2 text-[10px] font-mono pt-1">
+                          <div className="bg-white p-2 rounded-lg border border-slate-200">
+                            <span className="text-slate-400 block font-sans">DATA TERUNDUH</span>
+                            <span className="font-black text-slate-800 text-xs">{stats.kilobytesReceived} KB</span>
+                          </div>
+                          <div className="bg-white p-2 rounded-lg border border-slate-200">
+                            <span className="text-slate-400 block font-sans">PERMINTAAN SYNC</span>
+                            <span className="font-black text-slate-800 text-xs">{stats.syncRequests}x</span>
+                          </div>
+                          <div className="bg-white p-2 rounded-lg border border-slate-200">
+                            <span className="text-slate-400 block font-sans">CACHE HIT (0 BYTE)</span>
+                            <span className="font-black text-emerald-700 text-xs">{stats.unchangedHits}x</span>
+                          </div>
+                          <div className="bg-white p-2 rounded-lg border border-slate-200">
+                            <span className="text-slate-400 block font-sans">WRITE DIHEMAT</span>
+                            <span className="font-black text-[#0666AE] text-xs">{stats.writesDeduplicated}x</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Backup & Restore Tools */}
@@ -6114,7 +6375,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       Cadangkan Database (Backup JSON)
                     </h5>
                     <p className="text-[10px] text-slate-600 font-medium leading-relaxed">
-                      Unduh seluruh data CBT (Bank Soal, Siswa, Guru, Pengawas, Jadwal, dan Pengaturan) ke komputer Anda sebagai arsip aman sebelum ujian dimulai.
+                      Unduh seluruh data CBT (Bank Soal, Siswa, Guru, Pengawas, Jadwal, dan Pengaturan) ke komputer Anda sebagai arsip aman sebelum ganti database atau ujian dimulai.
                     </p>
                     <button
                       type="button"
@@ -6133,7 +6394,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       Pulihkan Database (Restore JSON)
                     </h5>
                     <p className="text-[10px] text-slate-600 font-medium leading-relaxed">
-                      Pilih file cadangan JSON yang telah diunduh sebelumnya untuk memulihkan seluruh data dan menyinkronkannya kembali ke Cloud Firestore.
+                      Pilih file cadangan JSON yang telah diunduh sebelumnya untuk memulihkan seluruh data dan menyinkronkannya kembali ke database aktif.
                     </p>
                     <label className="w-full py-2 bg-[#0666AE] hover:bg-[#0666AE]/90 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition shadow-sm cursor-pointer block text-center">
                       <Upload size={13} />

@@ -7,7 +7,9 @@ import {
   notifySync,
   isFirebaseConfigured,
   setSyncMode,
-  syncSingleSession
+  syncSingleSession,
+  updateLocalSessionCache,
+  loadSoalForMapel
 } from "../firebaseConfig";
 import { 
   Smartphone, 
@@ -256,11 +258,8 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
   };
 
   const scheduleSessionSync = (session: SesiSiswa) => {
-    // Save immediately to localStorage + notify React state so refresh/infractions keep every answer
-    const current = getDB.sessions();
-    const next = [...current.filter((s) => s.id !== session.id), session];
-    localStorage.setItem("exambro_sessions", JSON.stringify(next));
-    notifySync();
+    // Save immediately to authoritative memory/local cache so refresh/infractions keep every answer
+    updateLocalSessionCache(session);
     pendingSessionRef.current = session;
     if (sessionSyncTimerRef.current) return;
     sessionSyncTimerRef.current = setTimeout(() => {
@@ -270,14 +269,14 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       if (toSend) {
         syncSingleSession(toSend);
       }
-    }, 15000);
+    }, 12000);
   };
 
   useEffect(() => {
-    setSyncMode(loggedInStudent ? "student" : "staff", loggedInStudent?.nisn);
+    setSyncMode(loggedInStudent ? "student" : "student-login", loggedInStudent?.nisn);
     return () => {
       flushSessionSync();
-      setSyncMode("staff");
+      setSyncMode("portal-login");
     };
   }, [loggedInStudent?.nisn]);
 
@@ -511,6 +510,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
   // Token entry state
   const [tokenInput, setTokenInput] = useState("");
   const [tokenError, setTokenError] = useState<string | null>(null);
+  const [isStartingExam, setIsStartingExam] = useState(false);
 
   // Ongoing Exam state
   const [questions, setQuestions] = useState<Soal[]>([]);
@@ -834,12 +834,13 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
   };
 
   // Verifies dynamic tokens and launches physical exam frame
-  const handleVerifyToken = () => {
+  const handleVerifyToken = async () => {
+    if (isStartingExam) return;
     setTokenError(null);
     if (!selectedJadwal) return;
 
     // Check if the input matches any active token for this mapel
-    const matchedTokenObj = dbState.tokens.find(
+    const matchedTokenObj = getDB.tokens().find(
       t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === tokenInput.trim().toUpperCase()
     );
 
@@ -852,75 +853,85 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       return;
     }
 
-    // Initialize exam questions (honoring manual soalIds, guruIds filter, and normalized class matching)
-    const academicClasses = getDB.kelasAkademik();
-    const studentClassName = (loggedInStudent?.kelas || "").trim();
-    const studentAlias = canonicalClassAlias(studentClassName);
+    setIsStartingExam(true);
+    try {
+      // Fetch questions ONLY for this subject (saves huge egress across 350+ student devices)
+      const mapelSoal = await loadSoalForMapel(selectedJadwal.mapelId);
+      const cachedAllSoal = getDB.soal();
+      const soalPool = cachedAllSoal.length > 0 ? cachedAllSoal : mapelSoal;
 
-    const studentClassObj = academicClasses.find(
-      (ka) =>
-        ka.nama.trim().toLowerCase() === studentClassName.toLowerCase() ||
-        ka.id.trim().toLowerCase() === studentClassName.toLowerCase() ||
-        (studentAlias && canonicalClassAlias(ka.nama) === studentAlias)
-    );
-    const studentClassId = studentClassObj ? studentClassObj.id : "";
+      // Initialize exam questions (honoring manual soalIds, guruIds filter, and normalized class matching)
+      const academicClasses = getDB.kelasAkademik();
+      const studentClassName = (loggedInStudent?.kelas || "").trim();
+      const studentAlias = canonicalClassAlias(studentClassName);
 
-    const allQuestions = filterQuestionsForJadwal(selectedJadwal, dbState.soal, academicClasses, {
-      studentClassName,
-      studentClassId,
-    });
+      const studentClassObj = academicClasses.find(
+        (ka) =>
+          ka.nama.trim().toLowerCase() === studentClassName.toLowerCase() ||
+          ka.id.trim().toLowerCase() === studentClassName.toLowerCase() ||
+          (studentAlias && canonicalClassAlias(ka.nama) === studentAlias)
+      );
+      const studentClassId = studentClassObj ? studentClassObj.id : "";
 
-    if (allQuestions.length === 0) {
-      setTokenError("Ujian sedang disiapkan. Tidak ada butir soal ditemukan untuk mata pelajaran dan kelas Anda.");
-      return;
+      const allQuestions = filterQuestionsForJadwal(selectedJadwal, soalPool, academicClasses, {
+        studentClassName,
+        studentClassId,
+      });
+
+      if (allQuestions.length === 0) {
+        setTokenError("Ujian sedang disiapkan. Tidak ada butir soal ditemukan untuk mata pelajaran dan kelas Anda.");
+        return;
+      }
+
+      const existingOngoing = getDB.sessions().find(
+        (s) =>
+          s.id === loggedInStudent!.nisn &&
+          s.status === "Mengerjakan" &&
+          (s.mapelId === selectedJadwal.mapelId ||
+            (s.mapelNama || "").trim().toLowerCase() === mapelNama.trim().toLowerCase())
+      );
+
+      const resumedAnswers = existingOngoing?.jawabanSiswa || {};
+      const resumedRagu = existingOngoing?.raguRagu || {};
+      const resumedFilled = Object.keys(resumedAnswers).filter((k) => resumedAnswers[Number(k)]).length;
+
+      // Set duration & initialize exam states (clean if new or after Reset Sesi)
+      setSecondsRemaining(selectedJadwal.durasiMenit * 60);
+      setQuestions(allQuestions);
+      setCurrentIndex(0);
+      setStudentAnswers(resumedAnswers);
+      setRaguRaguAnswers(resumedRagu);
+      setSessionResetNotice(null);
+      setSessionForceFinishedNotice(false);
+      activeSessionCreatedRef.current = true;
+
+      // Register active CBT session dynamically
+      const studentSessi: SesiSiswa = {
+        id: loggedInStudent!.nisn,
+        siswaNama: loggedInStudent!.nama,
+        siswaKelas: loggedInStudent!.kelas,
+        mapelId: selectedJadwal.mapelId,
+        mapelNama: mapelNama,
+        jadwalId: selectedJadwal.id,
+        questionIds: existingOngoing?.questionIds?.length ? existingOngoing.questionIds : allQuestions.map((q) => q.id),
+        status: "Mengerjakan",
+        deviceId: existingOngoing?.deviceId || "Android-Device",
+        pelanggaranCount: existingOngoing?.pelanggaranCount || 0,
+        pelanggaranLogs: existingOngoing?.pelanggaranLogs || [],
+        jawabanTerisi: resumedFilled,
+        totalSoal: allQuestions.length,
+        raguRagu: resumedRagu,
+        jawabanSiswa: resumedAnswers,
+        lastUpdated: new Date().toISOString()
+      };
+
+      // Push new exam session atomically without colliding with other students
+      flushSessionSync(studentSessi);
+
+      setScreen("exam");
+    } finally {
+      setIsStartingExam(false);
     }
-
-    const existingOngoing = dbState.sessions.find(
-      (s) =>
-        s.id === loggedInStudent!.nisn &&
-        s.status === "Mengerjakan" &&
-        (s.mapelId === selectedJadwal.mapelId ||
-          (s.mapelNama || "").trim().toLowerCase() === mapelNama.trim().toLowerCase())
-    );
-
-    const resumedAnswers = existingOngoing?.jawabanSiswa || {};
-    const resumedRagu = existingOngoing?.raguRagu || {};
-    const resumedFilled = Object.keys(resumedAnswers).filter((k) => resumedAnswers[Number(k)]).length;
-
-    // Set duration & initialize exam states (clean if new or after Reset Sesi)
-    setSecondsRemaining(selectedJadwal.durasiMenit * 60);
-    setQuestions(allQuestions);
-    setCurrentIndex(0);
-    setStudentAnswers(resumedAnswers);
-    setRaguRaguAnswers(resumedRagu);
-    setSessionResetNotice(null);
-    setSessionForceFinishedNotice(false);
-    activeSessionCreatedRef.current = true;
-
-    // Register active CBT session dynamically
-    const studentSessi: SesiSiswa = {
-      id: loggedInStudent!.nisn,
-      siswaNama: loggedInStudent!.nama,
-      siswaKelas: loggedInStudent!.kelas,
-      mapelId: selectedJadwal.mapelId,
-      mapelNama: mapelNama,
-      jadwalId: selectedJadwal.id,
-      questionIds: existingOngoing?.questionIds?.length ? existingOngoing.questionIds : allQuestions.map((q) => q.id),
-      status: "Mengerjakan",
-      deviceId: existingOngoing?.deviceId || "Android-Device",
-      pelanggaranCount: existingOngoing?.pelanggaranCount || 0,
-      pelanggaranLogs: existingOngoing?.pelanggaranLogs || [],
-      jawabanTerisi: resumedFilled,
-      totalSoal: allQuestions.length,
-      raguRagu: resumedRagu,
-      jawabanSiswa: resumedAnswers,
-      lastUpdated: new Date().toISOString()
-    };
-
-    // Push new exam session atomically without colliding with other students
-    flushSessionSync(studentSessi);
-
-    setScreen("exam");
   };
 
   // Stores answer selections locally (instant) and batches remote sync every 15s for 350-student scale
@@ -1008,16 +1019,16 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       status: "Selesai"
     };
 
-    // Update Hasil database collection (replace prior record for this student + mapel)
-    const allHasil = getDB.hasil().filter(
-      (h) =>
-        !(
+    // Update Hasil atomically (replace only prior record for this student + mapel so concurrent students never overwrite each other)
+    const oldHasilIds = getDB.hasil()
+      .filter(
+        (h) =>
           (h.siswaNisn === loggedInStudent.nisn ||
             (h.siswaNama || "").toLowerCase() === loggedInStudent.nama.toLowerCase()) &&
           (h.mapelNama || "").toLowerCase() === mapelNama.toLowerCase()
-        )
-    );
-    setDB.hasil([...allHasil, matchHasil]);
+      )
+      .map((h) => h.id);
+    setDB.upsertHasil(matchHasil, oldHasilIds);
 
     // Update Student Session atomically to 'Selesai'
     const existingSes = getDB.sessions().find(s => s.id === loggedInStudent.nisn);
@@ -1823,10 +1834,11 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                 <button
                   type="button"
                   onClick={handleVerifyToken}
-                  className="w-full p-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs uppercase rounded-xl transition cursor-pointer flex items-center justify-center gap-1 shadow"
+                  disabled={isStartingExam}
+                  className="w-full p-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold text-xs uppercase rounded-xl transition cursor-pointer flex items-center justify-center gap-1 shadow"
                 >
                   <BookOpen size={13} />
-                  <span>Mulai Mengerjakan</span>
+                  <span>{isStartingExam ? "Memuat Soal Ujian..." : "Mulai Mengerjakan"}</span>
                 </button>
               </div>
             )}

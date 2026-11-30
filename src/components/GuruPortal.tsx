@@ -6,6 +6,9 @@ import {
   getSyncStatus,
   subscribeToSyncStatus,
   clearSyncError,
+  getBackendProvider,
+  forceSyncNow,
+  setSyncMode,
   SyncStatus,
 } from "../firebaseConfig";
 import { Soal, GuruAmpuan } from "../types";
@@ -33,6 +36,7 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardList,
+  RefreshCw,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import * as XLSX from "xlsx";
@@ -73,8 +77,9 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
     jadwalNgawas: getDB.jadwalNgawas(),
   });
 
-  // Keep synced with local observers
+  // Keep synced with local observers & scope sync mode to guru (omits live student sessions)
   useEffect(() => {
+    setSyncMode("guru");
     const unsub = subscribeToDB(() => {
       setDbState({
         soal: getDB.soal(),
@@ -89,7 +94,10 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
         jadwalNgawas: getDB.jadwalNgawas(),
       });
     });
-    return unsub;
+    return () => {
+      unsub();
+      setSyncMode("portal-login");
+    };
   }, []);
 
   const currentGuru = dbState.guru.find((g) => g.username === guruUser) || {
@@ -206,11 +214,13 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
   // Automatically repair any questions written by this teacher that have invalid/missing/deleted subject IDs
   useEffect(() => {
     if (!syncStatus.cloudReady || syncStatus.quotaExceeded) return;
-    if (dbState.soal.length > 0 && dbState.mapel.length > 0 && currentGuru.id && guruMapels.length > 0) {
+    const liveSoal = getDB.soal() as Soal[];
+    const liveMapel = getDB.mapel();
+    if (liveSoal.length > 0 && liveMapel.length > 0 && currentGuru.id && guruMapels.length > 0) {
       let needsRepair = false;
-      const repairedSoals = dbState.soal.map((s) => {
+      const repairedSoals = liveSoal.map((s) => {
         if (s.guruId === currentGuru.id) {
-          const mapelExists = dbState.mapel.some((m) => m.id === s.mapelId);
+          const mapelExists = liveMapel.some((m) => m.id === s.mapelId);
           if (!mapelExists && s.mapelId !== guruMapels[0].id) {
             needsRepair = true;
             return {
@@ -369,7 +379,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
     e.preventDefault();
     if (!plottingGroupTarget) return;
     const targetSet = new Set(plottingGroupTarget.soalIds);
-    const updated = dbState.soal.map((s) =>
+    const updated = (getDB.soal() as Soal[]).map((s) =>
       targetSet.has(s.id) ? { ...s, kelasIds: [...plottingKelasIds] } : s
     );
     setDB.soal(updated);
@@ -607,7 +617,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
 
   const handleDeleteHasil = (id: string) => {
     if (confirm("Apakah Anda yakin ingin menghapus 1 data hasil ujian ini dari server?")) {
-      setDB.deleteHasil(id, dbState.hasil);
+      setDB.deleteHasil(id, getDB.hasil());
       alert("Hasil ujian berhasil dihapus.");
     }
   };
@@ -982,13 +992,37 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
               {dbState.konfig.namaSekolah}
             </h2>
           </div>
-          <div className="text-[10px] font-bold px-2.5 py-1 rounded-lg border bg-slate-50 border-slate-200 text-slate-600 flex items-center gap-1.5">
+          <div className="text-[10px] font-bold px-2.5 py-1 rounded-lg border bg-slate-50 border-slate-200 text-slate-600 flex items-center gap-2">
             <span
               className={`w-2 h-2 rounded-full ${
-                syncStatus.pendingCount > 0 ? "bg-amber-500 animate-ping" : "bg-emerald-500"
+                syncStatus.lastError
+                  ? "bg-rose-500"
+                  : syncStatus.pendingCount > 0
+                  ? "bg-amber-500 animate-ping"
+                  : "bg-emerald-500"
               }`}
             />
-            <span>{syncStatus.pendingCount > 0 ? "Menyimpan ke Cloud..." : "Tersinkron Realtime"}</span>
+            <span>
+              {syncStatus.pendingCount > 0
+                ? "Menyimpan ke Cloud..."
+                : getBackendProvider() === "supabase"
+                ? "Tersinkron (Supabase)"
+                : getBackendProvider() === "firestore"
+                ? "Tersinkron (Firestore)"
+                : "Tersinkron Realtime"}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                forceSyncNow();
+                showToast("Menyinkronkan data terbaru dari server...");
+              }}
+              className="px-2 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 font-extrabold flex items-center gap-1 cursor-pointer"
+              title="Refresh data dari server"
+            >
+              <RefreshCw size={10} />
+              <span>Sync</span>
+            </button>
           </div>
         </div>
 

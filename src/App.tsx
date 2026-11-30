@@ -3,9 +3,9 @@ import AdminPortal from "./components/AdminPortal";
 import GuruPortal from "./components/GuruPortal";
 import PengawasPortal from "./components/PengawasPortal";
 import StudentSimulator from "./components/StudentSimulator";
-import { Shield, ArrowRight, Eye, EyeOff, Smartphone, AlertCircle, Cloud } from "lucide-react";
+import { Shield, ArrowRight, Eye, EyeOff, Smartphone, AlertCircle, Cloud, RefreshCw } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { getDB, subscribeToDB, getSyncStatus, subscribeToSyncStatus, SyncStatus } from "./firebaseConfig";
+import { getDB, subscribeToDB, getSyncStatus, subscribeToSyncStatus, forceSyncNow, SyncStatus } from "./firebaseConfig";
 
 export default function App() {
   // Check if query parameter specifies student mode
@@ -195,13 +195,21 @@ export default function App() {
                         Silakan login sebagai guru pengampu, administrator utama, atau pengawas aktif ruang CBT madrasah jika Anda pengelola.
                       </p>
 
-                      <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-100 text-[10px] font-bold text-slate-600">
+                      <div className="mt-2 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-slate-100 text-[10px] font-bold text-slate-600">
                         <Cloud size={12} className={syncStatus.cloudReady ? "text-emerald-600" : "text-amber-500 animate-pulse"} />
                         <span>
                           {syncStatus.cloudReady
                             ? "Data akun tersinkronisasi dari server"
                             : "Memuat daftar akun terbaru dari server..."}
                         </span>
+                        <button
+                          type="button"
+                          onClick={() => forceSyncNow()}
+                          title="Sinkronkan akun terbaru dari server"
+                          className="p-1 rounded-full hover:bg-slate-200 text-slate-500 hover:text-slate-800 cursor-pointer transition"
+                        >
+                          <RefreshCw size={10} />
+                        </button>
                       </div>
                     </div>
                   </div>

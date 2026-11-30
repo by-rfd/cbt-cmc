@@ -64,10 +64,39 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+interface VersionEntry {
+  version: string;
+  expiresAt: number;
+}
+
 const tableCache = new Map<string, CacheEntry>();
+const versionCache = new Map<string, VersionEntry>();
 
 function invalidateTableCache(table: string) {
   tableCache.delete(table);
+  versionCache.delete(table);
+}
+
+function parseKnownVersions(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "string") return {};
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  const out: Record<string, string> = {};
+  trimmed.split(",").forEach((pair) => {
+    const idx = pair.indexOf("=");
+    if (idx > 0) {
+      out[pair.slice(0, idx)] = pair.slice(idx + 1);
+    }
+  });
+  return out;
 }
 
 function normalizeSupabaseUrl(raw: string): { url: string; error?: string } {
@@ -156,8 +185,19 @@ function getSupabaseConfig(): { client: SupabaseClient | null; configError?: str
     return { client: null, keyKind, configError: normalized.error || "SUPABASE_URL tidak valid." };
   }
 
+  const fetchWithTimeout: typeof fetch = async (input, init) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      return await fetch(input, { ...init, signal: init?.signal ?? controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const client = createClient(normalized.url, rawKey, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: fetchWithTimeout },
   });
   return { client, host: new URL(normalized.url).hostname, keyKind };
 }
@@ -185,11 +225,51 @@ function supabase(): SupabaseClient | null {
   return getSupabaseState().client;
 }
 
-async function fetchAllRows(client: SupabaseClient, table: string): Promise<Array<{ id: string; payload: any }>> {
+async function getTableVersion(
+  client: SupabaseClient,
+  table: string,
+  forceFresh = false
+): Promise<string> {
   const now = Date.now();
-  const cached = tableCache.get(table);
-  if (cached && cached.expiresAt > now) {
-    return cached.rows;
+  if (!forceFresh) {
+    const cached = versionCache.get(table);
+    if (cached && cached.expiresAt > now) {
+      return cached.version;
+    }
+  }
+
+  // Ultra-tiny query: fetches 0 payload JSONB bytes (only count + latest updated_at timestamp)
+  const [countRes, latestRes] = await Promise.all([
+    client.from(table).select("id", { count: "exact", head: true }),
+    client.from(table).select("updated_at").order("updated_at", { ascending: false }).limit(1).maybeSingle(),
+  ]);
+
+  if (countRes.error) {
+    throw new Error(`${table} version count: ${countRes.error.message}`);
+  }
+  if (latestRes.error) {
+    throw new Error(`${table} version latest: ${latestRes.error.message}`);
+  }
+
+  const count = countRes.count ?? 0;
+  const latest = (latestRes.data as any)?.updated_at || "0";
+  const version = `${count}_${latest}`;
+  const ttl = CACHE_TTL_MS[table] ?? 2000;
+  versionCache.set(table, { version, expiresAt: Date.now() + ttl });
+  return version;
+}
+
+async function fetchAllRows(
+  client: SupabaseClient,
+  table: string,
+  forceFresh = false
+): Promise<Array<{ id: string; payload: any }>> {
+  const now = Date.now();
+  if (!forceFresh) {
+    const cached = tableCache.get(table);
+    if (cached && cached.expiresAt > now) {
+      return cached.rows;
+    }
   }
 
   const pageSize = 1000;
@@ -260,8 +340,18 @@ async function createApp() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Health probe for Supabase backend
+  // Health probe for database provider
   app.get("/api/db/health", async (_req, res) => {
+    const forcedProvider = (process.env.DB_PROVIDER || process.env.VITE_DB_PROVIDER || "").trim().toLowerCase();
+    if (forcedProvider === "firestore") {
+      return res.json({
+        provider: "firestore",
+        configured: true,
+        ok: true,
+        message: "Mode Cloud Firestore aktif sesuai konfigurasi DB_PROVIDER.",
+      });
+    }
+
     const { client, configError, host, keyKind } = getSupabaseState();
     if (configError) {
       return res.status(400).json({
@@ -283,7 +373,13 @@ async function createApp() {
     }
 
     try {
-      const { error } = await client.from("konfigurasi").select("id").limit(1);
+      const probeResult = await Promise.race([
+        client.from("konfigurasi").select("id").limit(1),
+        new Promise<{ error: { message: string } }>((resolve) =>
+          setTimeout(() => resolve({ error: { message: "Timeout menghubungi server Supabase (>3.5s)" } }), 3500)
+        ),
+      ]);
+      const error = probeResult?.error;
       if (error) {
         return res.status(500).json({
           provider: "supabase",
@@ -312,7 +408,7 @@ async function createApp() {
     }
   });
 
-  // Bulk bootstrap endpoint (reduces HTTP roundtrips significantly for 350+ devices)
+  // Bulk delta bootstrap endpoint (only transfers tables whose version watermark actually changed)
   app.get("/api/db/bootstrap", async (req, res) => {
     const client = supabase();
     if (!client) {
@@ -321,13 +417,30 @@ async function createApp() {
 
     const scope = String(req.query.scope || "staff");
     const nisn = String(req.query.nisn || "").trim();
+    const forceFresh = String(req.query.fresh || "") === "1";
+    const knownVersions = forceFresh ? {} : parseKnownVersions(req.query.v);
 
     try {
       if (scope === "student") {
-        // Lightweight student polling/bootstrap: only token, jadwal, plus student's own session
-        const [jadwalRows, tokenRows, sessionRes] = await Promise.all([
-          fetchAllRows(client, "jadwal_ujian"),
-          fetchAllRows(client, "token_ujian"),
+        const [jadwalVer, tokenVer, hasilVer] = await Promise.all([
+          getTableVersion(client, "jadwal_ujian", forceFresh),
+          getTableVersion(client, "token_ujian", forceFresh),
+          nisn ? getTableVersion(client, "hasil_ujian", forceFresh) : Promise.resolve("0"),
+        ]);
+
+        const [jadwalRows, tokenRows, hasilRows, sessionRes] = await Promise.all([
+          knownVersions.jadwal === jadwalVer
+            ? Promise.resolve(null)
+            : fetchAllRows(client, "jadwal_ujian", forceFresh),
+          knownVersions.tokens === tokenVer
+            ? Promise.resolve(null)
+            : fetchAllRows(client, "token_ujian", forceFresh),
+          !nisn || knownVersions.hasil === hasilVer
+            ? Promise.resolve(null)
+            : client
+                .from("hasil_ujian")
+                .select("id, payload")
+                .or(`id.ilike.h\\_${nisn}\\_%,payload->>siswaNisn.eq.${nisn}`),
           nisn
             ? client.from("sessions").select("id, payload").eq("id", nisn).maybeSingle()
             : Promise.resolve({ data: null, error: null }),
@@ -336,31 +449,54 @@ async function createApp() {
         if (sessionRes && "error" in sessionRes && sessionRes.error) {
           throw new Error(`sessions: ${sessionRes.error.message}`);
         }
+        if (hasilRows && "error" in hasilRows && hasilRows.error) {
+          throw new Error(`hasil_ujian: ${hasilRows.error.message}`);
+        }
 
         const mySession =
           sessionRes && "data" in sessionRes && sessionRes.data
             ? { id: sessionRes.data.id, ...(sessionRes.data.payload || {}) }
             : null;
 
+        const outData: Record<string, any> = { mySession };
+        if (jadwalRows !== null) outData.jadwal = extractItems(jadwalRows);
+        if (tokenRows !== null) outData.tokens = extractItems(tokenRows);
+        if (hasilRows && "data" in hasilRows) {
+          outData.myHasil = extractItems((hasilRows.data || []) as Array<{ id: string; payload: any }>);
+        }
+
         return res.json({
           ok: true,
-          data: {
-            jadwal: extractItems(jadwalRows),
-            tokens: extractItems(tokenRows),
-            mySession,
+          versions: {
+            jadwal: jadwalVer,
+            tokens: tokenVer,
+            hasil: hasilVer,
           },
+          data: outData,
         });
       }
 
       const keysToLoad =
-        scope === "studentInit"
-          ? ["kelas", "kelasAkademik", "mapel", "siswa", "soal", "jadwal", "tokens", "konfig"]
+        scope === "portalLogin"
+          ? ["guru", "pengawas", "konfig"]
+          : scope === "studentLogin" || scope === "studentInit"
+          ? ["kelas", "kelasAkademik", "mapel", "siswa", "jadwal", "tokens", "konfig"]
+          : scope === "guru"
+          ? ["kelas", "kelasAkademik", "mapel", "guru", "pengawas", "jadwalNgawas", "soal", "jadwal", "tokens", "hasil", "konfig"]
           : [...ALL_COLLECTION_KEYS];
 
+      const versionsOut: Record<string, string> = {};
       const entries = await Promise.all(
         keysToLoad.map(async (key) => {
           const table = TABLE_MAP[key];
-          const rows = await fetchAllRows(client, table);
+          const ver = await getTableVersion(client, table, forceFresh);
+          versionsOut[key] = ver;
+
+          if (!forceFresh && knownVersions[key] && knownVersions[key] === ver) {
+            return null;
+          }
+
+          const rows = await fetchAllRows(client, table, forceFresh);
           if (key === "konfig") {
             const docRow = rows.find((r) => r.id === "sekolah") || rows[0];
             return [key, docRow ? docRow.payload : null] as const;
@@ -369,14 +505,19 @@ async function createApp() {
         })
       );
 
-      const data = Object.fromEntries(entries);
-      return res.json({ ok: true, data });
+      const data = Object.fromEntries(entries.filter((e): e is readonly [string, any] => e !== null));
+      return res.json({
+        ok: true,
+        unchanged: Object.keys(data).length === 0,
+        versions: versionsOut,
+        data,
+      });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || "Gagal memuat data Supabase." });
     }
   });
 
-  // Get single collection
+  // Get single collection (supports ?mapelId=xxx on soal to minimize student exam egress)
   app.get("/api/db/collection/:key", async (req, res) => {
     const client = supabase();
     if (!client) {
@@ -387,6 +528,18 @@ async function createApp() {
       return res.status(400).json({ ok: false, error: `Koleksi tidak dikenal: ${req.params.key}` });
     }
     try {
+      const mapelIdFilter = String(req.query.mapelId || "").trim();
+      if (table === "soal" && mapelIdFilter) {
+        const { data, error } = await client
+          .from("soal")
+          .select("id, payload")
+          .eq("payload->>mapelId", mapelIdFilter);
+        if (error) {
+          throw new Error(`soal?mapelId: ${error.message}`);
+        }
+        return res.json({ ok: true, items: extractItems((data || []) as Array<{ id: string; payload: any }>) });
+      }
+
       const rows = await fetchAllRows(client, table);
       if (table === "konfigurasi") {
         const docRow = rows.find((r) => r.id === "sekolah") || rows[0];

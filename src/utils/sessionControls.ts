@@ -75,18 +75,17 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
     status: "Selesai",
   };
 
-  // Replace any older result for this student + mapel so there are no duplicate rows
+  // Replace any older result for this student + mapel atomically without clobbering other students' rows
   const prevHasil: HasilUjian[] = getDB.hasil();
-  const nextHasil = prevHasil.filter(
-    (h) =>
-      !(
+  const oldMatchingIds = prevHasil
+    .filter(
+      (h) =>
         (h.siswaNisn === ses.id ||
           (h.siswaNama || "").trim().toLowerCase() === (ses.siswaNama || "").trim().toLowerCase()) &&
         (h.mapelNama || "").trim().toLowerCase() === (resultRecord.mapelNama || "").trim().toLowerCase()
-      )
-  );
-  nextHasil.push(resultRecord);
-  setDB.hasil(nextHasil);
+    )
+    .map((h) => h.id);
+  setDB.upsertHasil(resultRecord, oldMatchingIds);
 
   const updatedSession: SesiSiswa = {
     ...ses,
