@@ -85,9 +85,11 @@ export interface JadwalUjian {
 export interface TokenUjian {
   id: string; // Mapel ID
   mapelNama: string;
-  token: string; // 6 digits
+  token: string; // 6 characters (4 letters + 2 digits)
   createdAt: number; // timestamp
   expiresAt: number; // timestamp (10 minutes rotation)
+  previousToken?: string; // Previous token kept valid during short grace period after rotation
+  previousExpiresAt?: number; // Grace expiry timestamp
 }
 
 export interface PelanggaranLog {
@@ -100,6 +102,7 @@ export interface SesiSiswa {
   id: string; // Nisn ATAU SiswaID
   siswaNama: string;
   siswaKelas: string;
+  siswaKelasId?: string;
   mapelNama: string;
   mapelId?: string;
   jadwalId?: string;
@@ -110,9 +113,19 @@ export interface SesiSiswa {
   pelanggaranLogs: PelanggaranLog[];
   jawabanTerisi: number;
   totalSoal: number;
+  remainingSeconds?: number;
+  startedAt?: string;
   raguRagu: Record<number, boolean>; // Index -> boolean
   jawabanSiswa: Record<number, string>; // Index -> key (A-E)
   lastUpdated: string;
+}
+
+export interface JawabanDetailItem {
+  soalId: string;
+  nomor: number;
+  jawaban: string;
+  kunci: string;
+  benar: boolean;
 }
 
 export interface HasilUjian {
@@ -122,6 +135,7 @@ export interface HasilUjian {
   siswaKelas: string;
   mapelId?: string;
   mapelNama: string;
+  jadwalId?: string;
   totalSoal: number;
   salah: number;
   benar: number;
@@ -129,6 +143,7 @@ export interface HasilUjian {
   tanggalSelesai: string;
   waktuSelesai?: string;
   status: "Selesai" | "Diskualifikasi";
+  jawabanDetail?: JawabanDetailItem[];
 }
 
 export interface KonfigurasiSekolah {

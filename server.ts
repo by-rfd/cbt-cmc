@@ -238,22 +238,20 @@ async function getTableVersion(
     }
   }
 
-  // Ultra-tiny query: fetches 0 payload JSONB bytes (only count + latest updated_at timestamp)
-  const [countRes, latestRes] = await Promise.all([
-    client.from(table).select("id", { count: "exact", head: true }),
-    client.from(table).select("updated_at").order("updated_at", { ascending: false }).limit(1).maybeSingle(),
-  ]);
+  // Ultra-tiny single query: fetches 0 payload JSONB bytes (count + latest updated_at in 1 roundtrip)
+  const { data, count, error } = await client
+    .from(table)
+    .select("updated_at", { count: "exact" })
+    .order("updated_at", { ascending: false })
+    .limit(1);
 
-  if (countRes.error) {
-    throw new Error(`${table} version count: ${countRes.error.message}`);
-  }
-  if (latestRes.error) {
-    throw new Error(`${table} version latest: ${latestRes.error.message}`);
+  if (error) {
+    throw new Error(`${table} version: ${error.message}`);
   }
 
-  const count = countRes.count ?? 0;
-  const latest = (latestRes.data as any)?.updated_at || "0";
-  const version = `${count}_${latest}`;
+  const totalCount = count ?? 0;
+  const latest = Array.isArray(data) && data[0] ? (data[0] as any).updated_at || "0" : "0";
+  const version = `${totalCount}_${latest}`;
   const ttl = CACHE_TTL_MS[table] ?? 2000;
   versionCache.set(table, { version, expiresAt: Date.now() + ttl });
   return version;
@@ -357,18 +355,8 @@ async function createApp() {
   const app = express();
   app.use(express.json({ limit: "25mb" }));
 
-  // Health probe for database provider
+  // Health probe for Supabase database
   app.get("/api/db/health", async (_req, res) => {
-    const forcedProvider = (process.env.DB_PROVIDER || process.env.VITE_DB_PROVIDER || "").trim().toLowerCase();
-    if (forcedProvider === "firestore") {
-      return res.json({
-        provider: "firestore",
-        configured: true,
-        ok: true,
-        message: "Mode Cloud Firestore aktif sesuai konfigurasi DB_PROVIDER.",
-      });
-    }
-
     const { client, configError, host, keyKind } = getSupabaseState();
     if (configError) {
       return res.status(400).json({
@@ -484,6 +472,7 @@ async function createApp() {
 
         return res.json({
           ok: true,
+          serverNow: Date.now(),
           versions: {
             jadwal: jadwalVer,
             tokens: tokenVer,
@@ -499,6 +488,8 @@ async function createApp() {
           ? ["guru", "pengawas", "konfig"]
           : scope === "studentLogin" || scope === "studentInit"
           ? ["kelas", "kelasAkademik", "mapel", "siswa", "jadwal", "tokens", "konfig"]
+          : scope === "pengawas"
+          ? ["kelas", "kelasAkademik", "mapel", "siswa", "pengawas", "jadwalNgawas", "jadwal", "tokens", "sessions", "hasil", "konfig"]
           : scope === "guru"
           ? ["kelas", "kelasAkademik", "mapel", "guru", "pengawas", "jadwalNgawas", "soal", "jadwal", "tokens", "hasil", "konfig"]
           : [...ALL_COLLECTION_KEYS];
@@ -536,6 +527,7 @@ async function createApp() {
       const data = Object.fromEntries(entries.filter((e): e is readonly [string, any] => e !== null));
       return res.json({
         ok: true,
+        serverNow: Date.now(),
         unchanged: Object.keys(data).length === 0,
         versions: versionsOut,
         data,
@@ -795,6 +787,121 @@ async function createApp() {
       return res.json({ ok: true });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err?.message || "Gagal mengosongkan tabel." });
+    }
+  });
+
+  // Coordinated atomic token rotation endpoint (deduplicates mapelIds, prevents multi-tab overwrites, preserves 3m grace token)
+  app.post("/api/db/tokens/rotate", async (req, res) => {
+    const client = supabase();
+    if (!client) {
+      return res.status(503).json({ ok: false, error: "Supabase belum dikonfigurasi." });
+    }
+
+    const generateToken4L2N = (avoid?: string): string => {
+      const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+      const numbers = "0123456789";
+      for (let attempt = 0; attempt < 10; attempt++) {
+        let tok = "";
+        for (let i = 0; i < 4; i++) tok += letters.charAt(Math.floor(Math.random() * letters.length));
+        for (let i = 0; i < 2; i++) tok += numbers.charAt(Math.floor(Math.random() * numbers.length));
+        if (!avoid || tok !== avoid) return tok;
+      }
+      return "EXAM26";
+    };
+
+    try {
+      const force = Boolean(req.body?.force);
+      const requestedMapelIds: string[] = Array.isArray(req.body?.mapelIds)
+        ? req.body.mapelIds.map(String).filter(Boolean)
+        : [];
+      const requestedSet = new Set(requestedMapelIds);
+      const now = Date.now();
+      const TTL_MS = 10 * 60 * 1000;
+      const GRACE_MS = 3 * 60 * 1000;
+
+      const [jadwalRows, mapelRows, tokenRows] = await Promise.all([
+        fetchAllRows(client, "jadwal_ujian", true),
+        fetchAllRows(client, "mapel", true),
+        fetchAllRows(client, "token_ujian", true),
+      ]);
+
+      const jadwals = extractItems(jadwalRows);
+      const mapels = extractItems(mapelRows);
+      const existingTokens = extractItems(tokenRows);
+
+      const mapelById = new Map<string, any>(mapels.map((m: any) => [String(m.id), m]));
+      const existingById = new Map<string, any>(existingTokens.map((t: any) => [String(t.id), t]));
+
+      const activeMapelIds = new Set<string>();
+      jadwals.forEach((j: any) => {
+        if (j?.mapelId) activeMapelIds.add(String(j.mapelId));
+      });
+      requestedMapelIds.forEach((id) => activeMapelIds.add(id));
+
+      const nextTokens: any[] = [];
+      const changedUpserts: Array<{ id: string; payload: any }> = [];
+
+      for (const mapelId of activeMapelIds) {
+        const existing = existingById.get(mapelId);
+        const matchMapel = mapelById.get(mapelId);
+        const mapelNama = matchMapel?.nama || existing?.mapelNama || "Ujian CBT";
+
+        const isTargetedForce = force && (requestedSet.size === 0 || requestedSet.has(mapelId));
+        const isStillFresh =
+          existing &&
+          existing.token &&
+          typeof existing.expiresAt === "number" &&
+          existing.expiresAt > now + 5000;
+
+        if (!isTargetedForce && isStillFresh) {
+          if (existing.mapelNama !== mapelNama) {
+            const updatedName = { ...existing, mapelNama };
+            nextTokens.push(updatedName);
+            changedUpserts.push({ id: mapelId, payload: updatedName });
+          } else {
+            nextTokens.push(existing);
+          }
+          continue;
+        }
+
+        const nextTokStr = generateToken4L2N(existing?.token);
+        const keepPrevious = existing?.token && existing.token !== nextTokStr;
+        const freshTokenObj: Record<string, any> = {
+          id: mapelId,
+          mapelNama,
+          token: nextTokStr,
+          createdAt: now,
+          expiresAt: now + TTL_MS,
+        };
+        if (keepPrevious) {
+          freshTokenObj.previousToken = existing.token;
+          freshTokenObj.previousExpiresAt = now + GRACE_MS;
+        }
+        nextTokens.push(freshTokenObj);
+        changedUpserts.push({ id: mapelId, payload: freshTokenObj });
+      }
+
+      const staleIds = existingTokens
+        .map((t: any) => String(t.id))
+        .filter((id: string) => id && !activeMapelIds.has(id));
+
+      if (staleIds.length > 0) {
+        await deleteIdsInChunks(client, "token_ujian", staleIds);
+      }
+      if (changedUpserts.length > 0) {
+        await upsertInChunks(client, "token_ujian", changedUpserts);
+      }
+      if (staleIds.length > 0 || changedUpserts.length > 0) {
+        invalidateTableCache("token_ujian");
+      }
+
+      return res.json({
+        ok: true,
+        serverNow: Date.now(),
+        items: nextTokens,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err?.message || "Gagal merotasi token ujian." });
     }
   });
 

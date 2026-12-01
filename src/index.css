@@ -14,6 +14,16 @@
   font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
 }
 
+.arabic-underline {
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+  text-underline-position: under;
+  text-decoration-skip-ink: none;
+  text-decoration-color: currentColor;
+}
+
 .bidi-plaintext {
   unicode-bidi: plaintext;
 }

@@ -5,12 +5,14 @@ import {
   setDB, 
   subscribeToDB, 
   notifySync,
-  isFirebaseConfigured,
   setSyncMode,
   syncSingleSession,
   updateLocalSessionCache,
   loadSoalForMapel,
-  forceSyncNow
+  forceSyncNow,
+  isSameStudentIdentity,
+  fetchSingleSessionFromServer,
+  getServerNowMs
 } from "../firebaseConfig";
 import { 
   Smartphone, 
@@ -34,7 +36,7 @@ import {
   RefreshCw
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { Siswa, Soal, JadwalUjian, SesiSiswa, HasilUjian } from "../types";
+import { Siswa, Soal, JadwalUjian, SesiSiswa, HasilUjian, JawabanDetailItem } from "../types";
 import { filterQuestionsForJadwal, canonicalClassAlias } from "../utils/examQuestionFilter";
 import RichMathText, { areAllOptionsArabicRtl, isArabicDominant } from "./RichMathText";
 
@@ -245,21 +247,63 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
   const activeSessionCreatedRef = useRef(false);
   const pendingSessionRef = useRef<SesiSiswa | null>(null);
   const sessionSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isSubmittingExamRef = useRef(false);
+  const [isSubmittingResult, setIsSubmittingResult] = useState(false);
+  const lastInfractionTimeRef = useRef(0);
 
-  const flushSessionSync = (explicitSession?: SesiSiswa) => {
+  const getStudentKey = (s: Siswa | null | undefined): string => {
+    if (!s) return "";
+    return (s.nisn || s.id || "").trim();
+  };
+
+  const buildActiveSessionSnapshot = (): SesiSiswa | null => {
+    const { loggedInStudent: st, selectedJadwal: jad, questions: qs, studentAnswers: ans, raguRaguAnswers: ragu, secondsRemaining: rem } =
+      latestExamRef.current;
+    if (!st || !jad) return null;
+    const sKey = getStudentKey(st);
+    const existing = getDB.sessions().find((s) => s.id === sKey);
+    const mapelObj = getDB.mapel().find((m) => m.id === jad.mapelId);
+    const filledCount = Object.keys(ans).filter((k) => ans[Number(k)]).length;
+    return {
+      id: sKey,
+      siswaNama: st.nama,
+      siswaKelas: st.kelas,
+      siswaKelasId: st.kelasId,
+      mapelId: jad.mapelId,
+      mapelNama: mapelObj ? mapelObj.nama : existing?.mapelNama || "Ujian Utama",
+      jadwalId: jad.id,
+      questionIds: existing?.questionIds?.length ? existing.questionIds : qs.map((q) => q.id),
+      status: existing?.status === "Diskualifikasi" ? "Diskualifikasi" : "Mengerjakan",
+      deviceId: existing?.deviceId || "Android-Device",
+      pelanggaranCount: existing?.pelanggaranCount || 0,
+      pelanggaranLogs: existing?.pelanggaranLogs || [],
+      jawabanTerisi: filledCount,
+      totalSoal: qs.length || existing?.totalSoal || 0,
+      remainingSeconds: rem,
+      startedAt: existing?.startedAt || new Date().toISOString(),
+      raguRagu: ragu,
+      jawabanSiswa: ans,
+      lastUpdated: new Date().toISOString(),
+    };
+  };
+
+  const flushSessionSync = async (explicitSession?: SesiSiswa, opts?: { keepalive?: boolean }) => {
     if (sessionSyncTimerRef.current) {
       clearTimeout(sessionSyncTimerRef.current);
       sessionSyncTimerRef.current = null;
     }
-    const target = explicitSession || pendingSessionRef.current;
+    let target = explicitSession || pendingSessionRef.current;
     pendingSessionRef.current = null;
+    if (!target && latestExamRef.current.screen === "exam") {
+      target = buildActiveSessionSnapshot();
+    }
     if (target) {
-      syncSingleSession(target);
+      await syncSingleSession(target, { force: true, keepalive: opts?.keepalive });
     }
   };
 
   const scheduleSessionSync = (session: SesiSiswa) => {
-    // Save immediately to authoritative memory/local cache so refresh/infractions keep every answer
+    // Save immediately to authoritative memory/local cache so refresh/disconnect keeps every answer
     updateLocalSessionCache(session);
     pendingSessionRef.current = session;
     if (sessionSyncTimerRef.current) return;
@@ -270,24 +314,25 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       if (toSend) {
         syncSingleSession(toSend);
       }
-    }, 12000);
+    }, 3500);
   };
 
   useEffect(() => {
-    setSyncMode(loggedInStudent ? "student" : "student-login", loggedInStudent?.nisn);
+    const sKey = getStudentKey(loggedInStudent);
+    setSyncMode(loggedInStudent ? "student" : "student-login", sKey || undefined);
     return () => {
-      flushSessionSync();
+      flushSessionSync(undefined, { keepalive: true });
       setSyncMode("portal-login");
     };
-  }, [loggedInStudent?.nisn]);
+  }, [loggedInStudent?.nisn, loggedInStudent?.id]);
 
   useEffect(() => {
     const handleFlush = () => {
       if (document.visibilityState === "hidden") {
-        flushSessionSync();
+        flushSessionSync(undefined, { keepalive: true });
       }
     };
-    const handlePageHide = () => flushSessionSync();
+    const handlePageHide = () => flushSessionSync(undefined, { keepalive: true });
     document.addEventListener("visibilitychange", handleFlush);
     window.addEventListener("pagehide", handlePageHide);
     return () => {
@@ -536,6 +581,25 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
 
   // Custom interactive submit confirmation modal (replaces native confirm dialog)
   const [showSubmitConfirmModal, setShowSubmitConfirmModal] = useState(false);
+
+  const latestExamRef = useRef({
+    screen,
+    loggedInStudent,
+    selectedJadwal,
+    questions,
+    studentAnswers,
+    raguRaguAnswers,
+    secondsRemaining,
+  });
+  latestExamRef.current = {
+    screen,
+    loggedInStudent,
+    selectedJadwal,
+    questions,
+    studentAnswers,
+    raguRaguAnswers,
+    secondsRemaining,
+  };
   
   // Date/Time calculation for filtering schedules
   const now = new Date();
@@ -588,12 +652,22 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       return;
     }
 
-    const activeSession = dbState.sessions.find((s) => s.id === loggedInStudent.nisn);
+    const sKey = getStudentKey(loggedInStudent);
+    const activeSession = dbState.sessions.find((s) => s.id === sKey);
 
     if (activeSession) {
+      const sameJadwalIfSelected =
+        !selectedJadwal ||
+        !activeSession.jadwalId ||
+        activeSession.jadwalId === selectedJadwal.id;
+
+      if (!sameJadwalIfSelected && screen === "select-exam") {
+        return;
+      }
+
       activeSessionCreatedRef.current = true;
 
-      if (activeSession.status === "Diskualifikasi" && screen === "exam") {
+      if (activeSession.status === "Diskualifikasi" && screen === "exam" && sameJadwalIfSelected) {
         setShowCheatWarning(false);
         setShowSubmitConfirmModal(false);
         setScreen("blocked");
@@ -608,7 +682,11 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
         return;
       }
 
-      if (activeSession.status === "Selesai" && (screen === "exam" || screen === "blocked")) {
+      if (
+        activeSession.status === "Selesai" &&
+        sameJadwalIfSelected &&
+        (screen === "exam" || screen === "blocked")
+      ) {
         if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
         setShowCheatWarning(false);
         setShowSubmitConfirmModal(false);
@@ -619,6 +697,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
 
       if (
         screen === "exam" &&
+        sameJadwalIfSelected &&
         Object.keys(studentAnswers).length === 0 &&
         activeSession.jawabanSiswa &&
         Object.keys(activeSession.jawabanSiswa).length > 0
@@ -648,27 +727,49 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       );
       setScreen("select-exam");
     }
-  }, [loggedInStudent, screen, dbState.sessions]);
+  }, [loggedInStudent, selectedJadwal, screen, dbState.sessions]);
 
-  // Window Focus & Security Cheat Detection (CBT full lockdown system)
+  // Window Focus & Security Cheat Detection (Mobile-safe CBT lockdown with debounce & cooldown)
   useEffect(() => {
     if (screen !== "exam" || bypassFocusListen) return;
 
+    let blurGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    let hiddenGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearPendingGraceTimers = () => {
+      if (blurGraceTimer) {
+        clearTimeout(blurGraceTimer);
+        blurGraceTimer = null;
+      }
+      if (hiddenGraceTimer) {
+        clearTimeout(hiddenGraceTimer);
+        hiddenGraceTimer = null;
+      }
+    };
+
     const triggerSecurityInfraction = (tipe: string, keterangan: string) => {
-      if (!loggedInStudent) return;
-      const currentSession = dbState.sessions.find(s => s.id === loggedInStudent.nisn);
+      const snap = latestExamRef.current;
+      if (!snap.loggedInStudent || snap.screen !== "exam" || isSubmittingExamRef.current) return;
+
+      const nowMs = Date.now();
+      // Cooldown prevents simultaneous blur + visibilitychange + resize from counting multiple strikes for 1 event
+      if (nowMs - lastInfractionTimeRef.current < 3500) return;
+      lastInfractionTimeRef.current = nowMs;
+
+      const sKey = getStudentKey(snap.loggedInStudent);
+      const currentSession = getDB.sessions().find((s) => s.id === sKey) || buildActiveSessionSnapshot();
       if (!currentSession || currentSession.status !== "Mengerjakan") return;
 
       const updatedInfractions = (currentSession.pelanggaranCount || 0) + 1;
       const logEntry = {
         timestamp: new Date().toLocaleTimeString("id-ID"),
         tipe: tipe,
-        keterangan: `${keterangan} (${updatedInfractions}x pelanggaran).`
+        keterangan: `${keterangan} (${updatedInfractions}x pelanggaran).`,
       };
 
       const updatedLogs = [...(currentSession.pelanggaranLogs || []), logEntry];
       const limit = dbState.konfig.batasPelanggaran || 3;
-      
+
       let newStatus: SesiSiswa["status"] = currentSession.status;
       if (updatedInfractions >= limit) {
         newStatus = "Diskualifikasi";
@@ -677,38 +778,58 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
         setShowCheatWarning(true);
       }
 
-      // Update immediately on infraction so proctor monitor receives alert in real time
       const latestSession: SesiSiswa = {
         ...currentSession,
+        remainingSeconds: snap.secondsRemaining,
         pelanggaranCount: updatedInfractions,
         pelanggaranLogs: updatedLogs,
         status: newStatus,
-        lastUpdated: new Date().toISOString()
+        lastUpdated: new Date().toISOString(),
       };
-      flushSessionSync(latestSession);
+      flushSessionSync(latestSession, { keepalive: true });
     };
 
-    // 1. Tab switches and loss of window focus
+    // 1. Tab switches and sustained loss of window focus (900ms grace ignores Android notification/volume overlays)
     const handleBlur = () => {
-      triggerSecurityInfraction("Pindah Layar / Tab", "Siswa keluar area fokus CBT.");
+      if (blurGraceTimer) clearTimeout(blurGraceTimer);
+      blurGraceTimer = setTimeout(() => {
+        blurGraceTimer = null;
+        if (typeof document !== "undefined" && !document.hasFocus()) {
+          triggerSecurityInfraction("Pindah Layar / Tab", "Siswa keluar area fokus CBT.");
+        }
+      }, 900);
+    };
+
+    const handleFocus = () => {
+      if (blurGraceTimer) {
+        clearTimeout(blurGraceTimer);
+        blurGraceTimer = null;
+      }
     };
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        triggerSecurityInfraction("Navigasi Latar Belakang", "Siswa membuka aplikasi lain atau menutupi layar utama.");
+        if (hiddenGraceTimer) clearTimeout(hiddenGraceTimer);
+        hiddenGraceTimer = setTimeout(() => {
+          hiddenGraceTimer = null;
+          if (document.hidden) {
+            triggerSecurityInfraction("Navigasi Latar Belakang", "Siswa membuka aplikasi lain atau mematikan layar.");
+          }
+        }, 600);
+      } else if (hiddenGraceTimer) {
+        clearTimeout(hiddenGraceTimer);
+        hiddenGraceTimer = null;
       }
     };
 
-    // 2. Prevent Split Screen, floating windows & PiP of phone via size tracking
+    // 2. Detect actual side-by-side Split Screen / Floating window ONLY via large horizontal width change
+    // (Vertical height changes from Android soft keyboard or browser address bar collapse are safely ignored!)
     let lastWidth = window.innerWidth;
-    let lastHeight = window.innerHeight;
     const handleResize = () => {
       const widthDiff = Math.abs(window.innerWidth - lastWidth);
-      const heightDiff = Math.abs(window.innerHeight - lastHeight);
-      if (widthDiff > 80 || heightDiff > 80) {
-        triggerSecurityInfraction("Split Screen / Ukuran Berubah", "Deteksi pembagian layar (split-screen), rotasi ilegal, atau floating widget.");
+      if (widthDiff > 140) {
         lastWidth = window.innerWidth;
-        lastHeight = window.innerHeight;
+        triggerSecurityInfraction("Split Screen / Floating Window", "Deteksi perubahan lebar layar (split-screen atau floating window).");
       }
     };
 
@@ -718,7 +839,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       triggerSecurityInfraction("Aksi Salin / Tempel", "Mencoba menyalin/menempel teks soal di area lembar ujian.");
     };
 
-    // 4. Intercept Inspect & Cheat keys (F12, Inspect, Alt+Tab, Win keys, Ctrl+C / Ctrl+V, etc.)
+    // 4. Intercept Inspect & Cheat keys
     const handleKeyDown = (e: KeyboardEvent) => {
       const isControlOrMeta = e.ctrlKey || e.metaKey || e.altKey;
       if (
@@ -728,17 +849,17 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       ) {
         e.preventDefault();
         e.stopPropagation();
-        triggerSecurityInfraction("Shortcuts Terlarang", `Mencoba menggunakan tombol pintas (${e.key || e.code}) untuk mengambil tangkapan layar, inspect, atau shortcut eksternal.`);
+        triggerSecurityInfraction("Shortcuts Terlarang", `Mencoba menggunakan tombol pintas (${e.key || e.code}).`);
       }
     };
 
     // 5. Intercept Right-click menu
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
-      triggerSecurityInfraction("Klik Kanan Dilarang", "Aksi klik kanan terblokir demi integritas ujian.");
     };
 
     window.addEventListener("blur", handleBlur);
+    window.addEventListener("focus", handleFocus);
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("resize", handleResize);
     window.addEventListener("keydown", handleKeyDown, true);
@@ -748,7 +869,9 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     document.addEventListener("cut", handleCopyPaste, true);
 
     return () => {
+      clearPendingGraceTimers();
       window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("keydown", handleKeyDown, true);
@@ -757,28 +880,49 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       document.removeEventListener("paste", handleCopyPaste, true);
       document.removeEventListener("cut", handleCopyPaste, true);
     };
-  }, [screen, loggedInStudent, dbState.sessions, dbState.konfig.batasPelanggaran, bypassFocusListen]);
+  }, [screen, dbState.konfig.batasPelanggaran, bypassFocusListen]);
 
-  // Handle countdown exam timer
+  // Handle countdown exam timer cleanly (no stale closure!)
   useEffect(() => {
-    if (screen === "exam") {
-      timerIntervalRef.current = setInterval(() => {
-        setSecondsRemaining(prev => {
-          if (prev <= 1) {
-            clearInterval(timerIntervalRef.current!);
-            handleForceSubmitExam();
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    } else {
+    if (screen !== "exam") {
       if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+      return;
     }
+
+    timerIntervalRef.current = setInterval(() => {
+      setSecondsRemaining((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
 
     return () => {
       if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
     };
+  }, [screen]);
+
+  // Auto-submit reliably when countdown hits 0 during active exam
+  useEffect(() => {
+    if (screen === "exam" && secondsRemaining === 0 && !isSubmittingExamRef.current) {
+      calculateAndCommitResult();
+    }
+  }, [screen, secondsRemaining]);
+
+  // Save remaining timer locally every 10s & sync to cloud periodically so re-login/reload restores exact progress & time
+  useEffect(() => {
+    if (screen !== "exam") return;
+    let tickCount = 0;
+    const checkpointInterval = setInterval(() => {
+      tickCount++;
+      const snap = latestExamRef.current;
+      if (!snap.loggedInStudent || snap.screen !== "exam" || isSubmittingExamRef.current) return;
+      const sesSnap = buildActiveSessionSnapshot();
+      if (!sesSnap) return;
+      updateLocalSessionCache(sesSnap);
+      // Force cloud sync every 30s so server retains recent remainingSeconds too
+      if (tickCount % 3 === 0) {
+        syncSingleSession(sesSnap, { force: true });
+      }
+    }, 10000);
+
+    return () => clearInterval(checkpointInterval);
   }, [screen]);
 
   // Format second countdown timer
@@ -802,12 +946,15 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     }
 
     const matchedSiswa = dbState.siswa.find(
-      s => s.username.toLowerCase() === u && (s.password ? s.password === p : p === "Password123")
+      (s) =>
+        ((s.username || "").trim().toLowerCase() === u ||
+          (s.nisn || "").trim().toLowerCase() === u ||
+          (s.noPeserta || "").trim().toLowerCase() === u) &&
+        (s.password ? s.password === p : p === "Password123")
     );
 
     if (matchedSiswa) {
       setLoggedInStudent(matchedSiswa);
-      // Auto transition to exam selection
       setScreen("select-exam");
     } else {
       setLoginError("Pasangan NISN/Username dan password salah.");
@@ -835,24 +982,41 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     forceSyncNow();
   };
 
-  // Verifies dynamic tokens and launches physical exam frame
+  // Verifies dynamic tokens (including 3-minute post-rotation grace token) and launches physical exam frame
   const handleVerifyToken = async () => {
     if (isStartingExam) return;
     setTokenError(null);
     if (!selectedJadwal) return;
 
     const cleanToken = tokenInput.trim().toUpperCase();
-    // Check if the input matches any active token for this mapel
-    let matchedTokenObj = getDB.tokens().find(
-      t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === cleanToken
-    );
+    if (!cleanToken) {
+      setTokenError("Masukkan 6 digit kode token terlebih dahulu.");
+      return;
+    }
+
+    const findMatchingToken = (tokensList: ReturnType<typeof getDB.tokens>) => {
+      const serverNow = getServerNowMs();
+      return tokensList.find((t) => {
+        if (t.id !== selectedJadwal.mapelId) return false;
+        if ((t.token || "").trim().toUpperCase() === cleanToken) return true;
+        if (
+          t.previousToken &&
+          t.previousToken.trim().toUpperCase() === cleanToken &&
+          (!t.previousExpiresAt || t.previousExpiresAt > serverNow)
+        ) {
+          return true;
+        }
+        return false;
+      });
+    };
+
+    // Check if the input matches any active token (or active grace token) for this mapel
+    let matchedTokenObj = findMatchingToken(getDB.tokens());
 
     // If not found locally (e.g. Pengawas just rotated token seconds ago), pull fresh tokens immediately
-    if (!matchedTokenObj && cleanToken) {
+    if (!matchedTokenObj) {
       await forceSyncNow();
-      matchedTokenObj = getDB.tokens().find(
-        t => t.id === selectedJadwal.mapelId && t.token.toUpperCase() === cleanToken
-      );
+      matchedTokenObj = findMatchingToken(getDB.tokens());
     }
 
     // Get all mapels to display name
@@ -860,7 +1024,17 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     const mapelNama = activeMapel ? activeMapel.nama : "Ujian Utama";
 
     if (!matchedTokenObj) {
-      setTokenError("Token salah atau telah kedaluwarsa. Silakan minta Token baru kepada Pengawas Ruang.");
+      const expiredGraceMatch = getDB.tokens().some(
+        (t) =>
+          t.id === selectedJadwal.mapelId &&
+          t.previousToken &&
+          t.previousToken.trim().toUpperCase() === cleanToken
+      );
+      setTokenError(
+        expiredGraceMatch
+          ? "Token lama sudah kedaluwarsa karena telah melewati masa rotasi. Silakan masukkan token terbaru dari Pengawas Ruang."
+          : "Token salah atau telah kedaluwarsa. Silakan minta Token terbaru kepada Pengawas Ruang."
+      );
       return;
     }
 
@@ -894,21 +1068,61 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
         return;
       }
 
-      const existingOngoing = getDB.sessions().find(
-        (s) =>
-          s.id === loggedInStudent!.nisn &&
-          s.status === "Mengerjakan" &&
-          (s.mapelId === selectedJadwal.mapelId ||
-            (s.mapelNama || "").trim().toLowerCase() === mapelNama.trim().toLowerCase())
-      );
+      const sKey = getStudentKey(loggedInStudent);
+      const matchOngoingSession = (sessionsList: SesiSiswa[]) =>
+        sessionsList.find(
+          (s) =>
+            s.id === sKey &&
+            s.status === "Mengerjakan" &&
+            (s.jadwalId
+              ? s.jadwalId === selectedJadwal.id
+              : s.mapelId === selectedJadwal.mapelId ||
+                (s.mapelNama || "").trim().toLowerCase() === mapelNama.trim().toLowerCase())
+        );
+
+      let existingOngoing = matchOngoingSession(getDB.sessions());
+      if (!existingOngoing && sKey) {
+        // Double-check server directly so switching phones/browsers never loses in-progress answers
+        const serverSes = await fetchSingleSessionFromServer(sKey);
+        if (serverSes) {
+          existingOngoing = matchOngoingSession([serverSes]);
+        }
+      }
+
+      // Re-apply saved question order on resume so shuffled questions keep exact numbering & answers stay aligned!
+      let finalQuestions = allQuestions;
+      if (existingOngoing?.questionIds && existingOngoing.questionIds.length > 0) {
+        const byId = new Map(allQuestions.map((q) => [q.id, q]));
+        const reordered = existingOngoing.questionIds
+          .map((qId) => byId.get(qId))
+          .filter((q): q is Soal => Boolean(q));
+        if (reordered.length > 0) {
+          const seen = new Set(reordered.map((q) => q.id));
+          const extras = allQuestions.filter((q) => !seen.has(q.id));
+          finalQuestions = [...reordered, ...extras];
+        }
+      }
 
       const resumedAnswers = existingOngoing?.jawabanSiswa || {};
       const resumedRagu = existingOngoing?.raguRagu || {};
       const resumedFilled = Object.keys(resumedAnswers).filter((k) => resumedAnswers[Number(k)]).length;
 
+      const defaultSeconds = selectedJadwal.durasiMenit * 60;
+      const resumedSeconds =
+        existingOngoing &&
+        typeof existingOngoing.remainingSeconds === "number" &&
+        existingOngoing.remainingSeconds > 0 &&
+        existingOngoing.remainingSeconds <= defaultSeconds
+          ? existingOngoing.remainingSeconds
+          : defaultSeconds;
+
+      // Reset submission lock for fresh session start
+      isSubmittingExamRef.current = false;
+      setIsSubmittingResult(false);
+
       // Set duration & initialize exam states (clean if new or after Reset Sesi)
-      setSecondsRemaining(selectedJadwal.durasiMenit * 60);
-      setQuestions(allQuestions);
+      setSecondsRemaining(resumedSeconds);
+      setQuestions(finalQuestions);
       setCurrentIndex(0);
       setStudentAnswers(resumedAnswers);
       setRaguRaguAnswers(resumedRagu);
@@ -918,26 +1132,29 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
 
       // Register active CBT session dynamically
       const studentSessi: SesiSiswa = {
-        id: loggedInStudent!.nisn,
+        id: sKey,
         siswaNama: loggedInStudent!.nama,
         siswaKelas: loggedInStudent!.kelas,
+        siswaKelasId: loggedInStudent!.kelasId,
         mapelId: selectedJadwal.mapelId,
         mapelNama: mapelNama,
         jadwalId: selectedJadwal.id,
-        questionIds: existingOngoing?.questionIds?.length ? existingOngoing.questionIds : allQuestions.map((q) => q.id),
+        questionIds: finalQuestions.map((q) => q.id),
         status: "Mengerjakan",
         deviceId: existingOngoing?.deviceId || "Android-Device",
         pelanggaranCount: existingOngoing?.pelanggaranCount || 0,
         pelanggaranLogs: existingOngoing?.pelanggaranLogs || [],
         jawabanTerisi: resumedFilled,
-        totalSoal: allQuestions.length,
+        totalSoal: finalQuestions.length,
+        remainingSeconds: resumedSeconds,
+        startedAt: existingOngoing?.startedAt || new Date().toISOString(),
         raguRagu: resumedRagu,
         jawabanSiswa: resumedAnswers,
-        lastUpdated: new Date().toISOString()
+        lastUpdated: new Date().toISOString(),
       };
 
-      // Push new exam session atomically without colliding with other students
-      flushSessionSync(studentSessi);
+      // Push exam session immediately so Live Monitoring picks it up right away
+      await flushSessionSync(studentSessi);
 
       setScreen("exam");
     } finally {
@@ -945,133 +1162,178 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
     }
   };
 
-  // Stores answer selections locally (instant) and batches remote sync every 15s for 350-student scale
+  // Stores answer selections locally (instant) and schedules Supabase sync cleanly
   const handleSelectAnswer = (optionKey: string) => {
-    if (!loggedInStudent) return;
+    if (!loggedInStudent || isSubmittingExamRef.current) return;
     const newAnswers = { ...studentAnswers, [currentIndex]: optionKey };
     setStudentAnswers(newAnswers);
 
-    const filledCount = Object.keys(newAnswers).filter(k => newAnswers[Number(k)]).length;
-    const existing = getDB.sessions().find(s => s.id === loggedInStudent.nisn);
-    if (existing) {
+    const sKey = getStudentKey(loggedInStudent);
+    const filledCount = Object.keys(newAnswers).filter((k) => newAnswers[Number(k)]).length;
+    const baseSession =
+      getDB.sessions().find((s) => s.id === sKey) || buildActiveSessionSnapshot();
+    if (baseSession) {
       scheduleSessionSync({
-        ...existing,
+        ...baseSession,
         jawabanTerisi: filledCount,
         jawabanSiswa: newAnswers,
-        lastUpdated: new Date().toISOString()
+        remainingSeconds: latestExamRef.current.secondsRemaining,
+        lastUpdated: new Date().toISOString(),
       });
     }
   };
 
   // Toggle "Ragu-Ragu" (Maybe) state
   const handleToggleRaguRagu = () => {
-    if (!loggedInStudent) return;
+    if (!loggedInStudent || isSubmittingExamRef.current) return;
     const key = currentIndex;
     const newVal = !raguRaguAnswers[key];
     const newRagu = { ...raguRaguAnswers, [key]: newVal };
     setRaguRaguAnswers(newRagu);
 
-    const existing = getDB.sessions().find(s => s.id === loggedInStudent.nisn);
-    if (existing) {
+    const sKey = getStudentKey(loggedInStudent);
+    const baseSession =
+      getDB.sessions().find((s) => s.id === sKey) || buildActiveSessionSnapshot();
+    if (baseSession) {
       scheduleSessionSync({
-        ...existing,
+        ...baseSession,
         raguRagu: newRagu,
-        lastUpdated: new Date().toISOString()
+        remainingSeconds: latestExamRef.current.secondsRemaining,
+        lastUpdated: new Date().toISOString(),
       });
     }
   };
 
-  // Submit forces exam completion instantly (on countdown timer end)
-  const handleForceSubmitExam = () => {
-    if (!loggedInStudent || !selectedJadwal) return;
-    calculateAndCommitResult();
-  };
-
-  // Standard interactive user submit 
+  // Standard interactive user submit
   const handleSubmitExam = () => {
     if (!loggedInStudent || !selectedJadwal) return;
     setShowSubmitConfirmModal(true);
   };
 
-  // Calculates scores and updates database
-  const calculateAndCommitResult = () => {
-    if (!loggedInStudent || !selectedJadwal) return;
+  // Calculates scores, builds per-question detail, and awaits cloud persistence before showing completed screen
+  const calculateAndCommitResult = async () => {
+    const {
+      loggedInStudent: student,
+      selectedJadwal: jadwal,
+      questions: qs,
+      studentAnswers: ansMap,
+      raguRaguAnswers: raguMap,
+    } = latestExamRef.current;
 
-    // Mapel name lookup
-    const map = getDB.mapel().find(m => m.id === selectedJadwal.mapelId);
-    const mapelNama = map ? map.nama : "Ujian Utama";
+    if (!student || !jadwal || qs.length === 0) return;
+    if (isSubmittingExamRef.current) return;
 
-    let correct = 0;
-    let wrong = 0;
+    isSubmittingExamRef.current = true;
+    setIsSubmittingResult(true);
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
 
-    questions.forEach((soal, idx) => {
-      const studentAns = studentAnswers[idx];
-      if (studentAns === soal.kunci) {
-        correct++;
-      } else {
-        wrong++;
-      }
-    });
+    try {
+      const sKey = getStudentKey(student);
+      const map = getDB.mapel().find((m) => m.id === jadwal.mapelId);
+      const mapelNama = map ? map.nama : "Ujian Utama";
 
-    const score = Math.round((correct / questions.length) * 100);
+      let correct = 0;
+      let wrong = 0;
+      const jawabanDetail: JawabanDetailItem[] = [];
 
-    const matchHasil: HasilUjian = {
-      id: `h_${loggedInStudent.nisn}_${selectedJadwal.mapelId}_${Date.now()}`,
-      siswaNisn: loggedInStudent.nisn,
-      siswaNama: loggedInStudent.nama,
-      siswaKelas: loggedInStudent.kelas,
-      mapelId: selectedJadwal.mapelId,
-      mapelNama: mapelNama,
-      totalSoal: questions.length,
-      salah: wrong,
-      benar: correct,
-      nilai: score,
-      tanggalSelesai: new Date().toLocaleString("id-ID"),
-      status: "Selesai"
-    };
-
-    // Update Hasil atomically (replace only prior record for this student + mapel so concurrent students never overwrite each other)
-    const oldHasilIds = getDB.hasil()
-      .filter(
-        (h) =>
-          (h.siswaNisn === loggedInStudent.nisn ||
-            (h.siswaNama || "").toLowerCase() === loggedInStudent.nama.toLowerCase()) &&
-          (h.mapelNama || "").toLowerCase() === mapelNama.toLowerCase()
-      )
-      .map((h) => h.id);
-    setDB.upsertHasil(matchHasil, oldHasilIds);
-
-    // Update Student Session atomically to 'Selesai'
-    const existingSes = getDB.sessions().find(s => s.id === loggedInStudent.nisn);
-    const finishedSession: SesiSiswa = existingSes
-      ? {
-          ...existingSes,
-          status: "Selesai",
-          jawabanTerisi: Object.keys(studentAnswers).filter((k) => studentAnswers[Number(k)]).length,
-          jawabanSiswa: studentAnswers,
-          raguRagu: raguRaguAnswers,
-          totalSoal: questions.length,
-          lastUpdated: new Date().toISOString(),
+      qs.forEach((soal, idx) => {
+        const studentAns = (ansMap[idx] || "").toString().trim().toUpperCase();
+        const isCorrect = Boolean(studentAns && studentAns === soal.kunci);
+        if (isCorrect) {
+          correct++;
+        } else {
+          wrong++;
         }
-      : {
-          id: loggedInStudent.nisn,
-          siswaNama: loggedInStudent.nama,
-          siswaKelas: loggedInStudent.kelas,
-          mapelId: selectedJadwal.mapelId,
-          mapelNama: mapelNama,
-          status: "Selesai",
-          deviceId: "Android-Device",
-          pelanggaranCount: 0,
-          pelanggaranLogs: [],
-          jawabanTerisi: Object.keys(studentAnswers).filter((k) => studentAnswers[Number(k)]).length,
-          totalSoal: questions.length,
-          raguRagu: raguRaguAnswers,
-          jawabanSiswa: studentAnswers,
-          lastUpdated: new Date().toISOString(),
-        };
-    flushSessionSync(finishedSession);
+        jawabanDetail.push({
+          soalId: soal.id,
+          nomor: idx + 1,
+          jawaban: studentAns,
+          kunci: soal.kunci,
+          benar: isCorrect,
+        });
+      });
 
-    setScreen("completed");
+      const score = Math.round((correct / qs.length) * 100);
+
+      const matchHasil: HasilUjian = {
+        id: `h_${sKey}_${jadwal.mapelId}_${Date.now()}`,
+        siswaNisn: sKey,
+        siswaNama: student.nama,
+        siswaKelas: student.kelas,
+        mapelId: jadwal.mapelId,
+        mapelNama: mapelNama,
+        jadwalId: jadwal.id,
+        totalSoal: qs.length,
+        salah: wrong,
+        benar: correct,
+        nilai: score,
+        tanggalSelesai: new Date().toLocaleString("id-ID"),
+        status: "Selesai",
+        jawabanDetail,
+      };
+
+      // Strictly identify student by NISN (never overwrite another student who has the same name!)
+      const oldHasilIds = getDB
+        .hasil()
+        .filter((h) => {
+          const sameStudent = isSameStudentIdentity(
+            { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas },
+            { nisn: sKey, nama: student.nama, kelas: student.kelas }
+          );
+          if (!sameStudent) return false;
+          const sameJadwal = h.jadwalId && jadwal.id ? h.jadwalId === jadwal.id : true;
+          const sameMapel =
+            (h.mapelId && h.mapelId === jadwal.mapelId) ||
+            (h.mapelNama || "").trim().toLowerCase() === mapelNama.toLowerCase();
+          return sameMapel && sameJadwal;
+        })
+        .map((h) => h.id);
+
+      await setDB.upsertHasil(matchHasil, oldHasilIds, { keepalive: true });
+
+      // Update Student Session atomically to 'Selesai'
+      const existingSes = getDB.sessions().find((s) => s.id === sKey);
+      const finishedSession: SesiSiswa = existingSes
+        ? {
+            ...existingSes,
+            jadwalId: jadwal.id,
+            siswaKelasId: student.kelasId,
+            status: "Selesai",
+            remainingSeconds: 0,
+            jawabanTerisi: Object.keys(ansMap).filter((k) => ansMap[Number(k)]).length,
+            jawabanSiswa: ansMap,
+            raguRagu: raguMap,
+            totalSoal: qs.length,
+            lastUpdated: new Date().toISOString(),
+          }
+        : {
+            id: sKey,
+            siswaNama: student.nama,
+            siswaKelas: student.kelas,
+            siswaKelasId: student.kelasId,
+            mapelId: jadwal.mapelId,
+            mapelNama: mapelNama,
+            jadwalId: jadwal.id,
+            questionIds: qs.map((q) => q.id),
+            status: "Selesai",
+            deviceId: "Android-Device",
+            pelanggaranCount: 0,
+            pelanggaranLogs: [],
+            jawabanTerisi: Object.keys(ansMap).filter((k) => ansMap[Number(k)]).length,
+            totalSoal: qs.length,
+            remainingSeconds: 0,
+            raguRagu: raguMap,
+            jawabanSiswa: ansMap,
+            lastUpdated: new Date().toISOString(),
+          };
+      await flushSessionSync(finishedSession, { keepalive: true });
+
+      setShowSubmitConfirmModal(false);
+      setScreen("completed");
+    } finally {
+      setIsSubmittingResult(false);
+      isSubmittingExamRef.current = false;
+    }
   };
 
   // Admin / Pengawas bypass passcode to exit from client app
@@ -1094,6 +1356,11 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
       if (document.fullscreenElement || (document as any).webkitFullscreenElement) {
         const exitMethod = document.exitFullscreen || (document as any).webkitExitFullscreen;
         if (exitMethod) exitMethod.call(document).catch(() => {});
+      }
+
+      // Flush latest progress cleanly before exiting
+      if (screen === "exam") {
+        flushSessionSync(undefined, { keepalive: true });
       }
 
       // Reset simulator flow to clean start
@@ -1120,7 +1387,8 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
   // Re-enable / Reset simulator blocks (admin simulation helper click)
   const handleResetSimulatorBlock = () => {
     if (!loggedInStudent) return;
-    const existing = getDB.sessions().find(s => s.id === loggedInStudent.nisn);
+    const sKey = getStudentKey(loggedInStudent);
+    const existing = getDB.sessions().find(s => s.id === sKey);
     if (existing) {
       flushSessionSync({
         ...existing,
@@ -1648,19 +1916,27 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
 
                             const isTimeActive = !isBeforeStart;
 
+                            const sKey = getStudentKey(loggedInStudent);
                             const liveSession = dbState.sessions.find(
                               (s) =>
-                                s.id === loggedInStudent.nisn &&
-                                (s.mapelId === jadwal.mapelId ||
-                                  (s.mapelNama || "").trim().toLowerCase() === mapelName.trim().toLowerCase())
+                                s.id === sKey &&
+                                (s.jadwalId
+                                  ? s.jadwalId === jadwal.id
+                                  : s.mapelId === jadwal.mapelId ||
+                                    (s.mapelNama || "").trim().toLowerCase() === mapelName.trim().toLowerCase())
                             );
-                            const existingHasil = dbState.hasil.find(
-                              (h: any) =>
-                                (h.siswaNisn === loggedInStudent.nisn ||
-                                  (h.siswaNama || "").trim().toLowerCase() === loggedInStudent.nama.trim().toLowerCase()) &&
-                                (h.mapelId === jadwal.mapelId ||
-                                  (h.mapelNama || "").trim().toLowerCase() === mapelName.trim().toLowerCase())
-                            );
+                            const existingHasil = dbState.hasil.find((h: any) => {
+                              const sameStudent = isSameStudentIdentity(
+                                { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas },
+                                { nisn: sKey, nama: loggedInStudent.nama, kelas: loggedInStudent.kelas }
+                              );
+                              if (!sameStudent) return false;
+                              if (h.jadwalId && jadwal.id && h.jadwalId !== jadwal.id) return false;
+                              return (
+                                h.mapelId === jadwal.mapelId ||
+                                (h.mapelNama || "").trim().toLowerCase() === mapelName.trim().toLowerCase()
+                              );
+                            });
 
                             const isSessionBlocked = liveSession?.status === "Diskualifikasi";
                             const isSessionCompleted = liveSession?.status === "Selesai" || Boolean(existingHasil);
@@ -2178,7 +2454,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                         <div className="p-3 bg-slate-900 border border-slate-850 rounded-xl">
                           <p className="text-[10px] text-slate-400">Pelanggaran Terkumpul Sistem:</p>
                           <p className="font-mono font-black text-rose-600 text-sm mt-0.5">
-                            {dbState.sessions.find(s => s.id === loggedInStudent.nisn)?.pelanggaranCount || 0} / {dbState.konfig.batasPelanggaran || 3} KALI
+                            {dbState.sessions.find(s => s.id === getStudentKey(loggedInStudent))?.pelanggaranCount || 0} / {dbState.konfig.batasPelanggaran || 3} KALI
                           </p>
                         </div>
                       )}
@@ -2261,19 +2537,20 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                       <div className="space-y-2 mt-4">
                         <button
                           type="button"
+                          disabled={isSubmittingResult}
                           onClick={() => {
-                            setShowSubmitConfirmModal(false);
                             calculateAndCommitResult();
                           }}
-                          className="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-700 hover:to-emerald-600 text-white font-extrabold text-[10px] uppercase rounded-xl transition cursor-pointer shadow-md text-center hover:scale-[1.01] active:scale-95 animate-pulse"
+                          className="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-emerald-500 hover:from-emerald-700 hover:to-emerald-600 disabled:opacity-60 text-white font-extrabold text-[10px] uppercase rounded-xl transition cursor-pointer shadow-md text-center hover:scale-[1.01] active:scale-95"
                         >
-                          YA, SAYA YAKIN - SELESAI UJIAN
+                          {isSubmittingResult ? "MENYIMPAN JAWABAN KE SERVER..." : "YA, SAYA YAKIN - SELESAI UJIAN"}
                         </button>
 
                         <button
                           type="button"
+                          disabled={isSubmittingResult}
                           onClick={() => setShowSubmitConfirmModal(false)}
-                          className="w-full py-2 bg-slate-900 hover:bg-slate-850 hover:text-white text-slate-300 border border-slate-800 font-extrabold text-[9px] uppercase rounded-xl transition cursor-pointer text-center"
+                          className="w-full py-2 bg-slate-900 hover:bg-slate-850 hover:text-white disabled:opacity-50 text-slate-300 border border-slate-800 font-extrabold text-[9px] uppercase rounded-xl transition cursor-pointer text-center"
                         >
                           BATAL, PERIKSA KEMBALI
                         </button>
@@ -2305,7 +2582,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                 <div className="w-full bg-white p-3 rounded-xl border border-rose-150 text-left space-y-1.5 overflow-hidden">
                   <p className="text-[9px] text-[#0666AE] font-black uppercase">LOG PELANGGARAN KECURANGAN:</p>
                   <div className="max-h-[90px] overflow-y-auto space-y-1 text-[8.5px] no-scrollbar">
-                    {dbState.sessions.find(s => s.id === loggedInStudent.nisn)?.pelanggaranLogs?.map((log: any, idx: number) => (
+                    {dbState.sessions.find(s => s.id === getStudentKey(loggedInStudent))?.pelanggaranLogs?.map((log: any, idx: number) => (
                       <p key={idx} className="text-rose-750 font-bold border-l-2 border-rose-300 pl-1">
                         [{log.timestamp}] {log.keterangan || "Tab focus switch"}
                       </p>
@@ -2351,7 +2628,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                   <p className="text-[10px] text-slate-500 leading-relaxed font-semibold max-w-xs">
                     {sessionForceFinishedNotice
                       ? "Sesi ujian Anda telah diselesaikan melalui Submit Paksa oleh Pengawas/Admin. Jawaban terakhir Anda sudah otomatis dinilai dan direkap."
-                      : "Terima kasih telah berpartisipasi menegakkan ujian jujur. Jawaban Anda telah tersinkronisasi sepenuhnya ke bank server Cloud Firestore."}
+                      : "Terima kasih telah berpartisipasi menegakkan ujian jujur. Jawaban Anda telah tersinkronisasi sepenuhnya ke Server Cloud Supabase."}
                   </p>
                 </div>
 
@@ -2368,7 +2645,7 @@ export default function StudentSimulator({ standalone = false }: { standalone?: 
                   </div>
                   <div className="flex justify-between border-t border-slate-50 pt-1.5">
                     <span className="text-slate-450">Sinkronisasi:</span>
-                    <span className="font-black text-emerald-700">✓ CLOUD FIRESTORE</span>
+                    <span className="font-black text-emerald-700">✓ SERVER SUPABASE</span>
                   </div>
                 </div>
 

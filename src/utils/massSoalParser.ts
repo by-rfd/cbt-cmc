@@ -65,11 +65,45 @@ const ARABIC_OPT_TO_LATIN: Record<string, OpsiKey> = {
   و: "E",
 };
 
+const FMT_TAGS_REGEX = /\[\[(?:\/)?(?:U|B|I)\]\]|<\/?(?:u|b|strong|i|em)>/gi;
+
 // Strip Unicode directional controls, zero-width spaces, and formatting markers ONLY for structural prefix inspection
 function stripBidiControls(str: string): string {
   return str
     .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u061C]/g, "")
-    .replace(/\[\[\/?U\]\]|<\/?u>/gi, "");
+    .replace(FMT_TAGS_REGEX, "");
+}
+
+// Preserve inline [[B]]/[[I]]/[[U]] formatting inside the body after a matched structural prefix
+function extractPreservedRest(rawLine: string, strippedPrefixLen: number): string {
+  const withoutBidi = rawLine.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u061C]/g, "").trimStart();
+  if (!FMT_TAGS_REGEX.test(withoutBidi)) {
+    FMT_TAGS_REGEX.lastIndex = 0;
+    return withoutBidi.slice(strippedPrefixLen).trim();
+  }
+  FMT_TAGS_REGEX.lastIndex = 0;
+
+  let nonTagSeen = 0;
+  let cutIdx = withoutBidi.length;
+  for (let i = 0; i < withoutBidi.length; ) {
+    const restSlice = withoutBidi.slice(i);
+    const tagMatch = restSlice.match(/^(?:\[\[(?:\/)?(?:U|B|I)\]\]|<\/?(?:u|b|strong|i|em)>)/i);
+    if (tagMatch) {
+      if (nonTagSeen >= strippedPrefixLen) {
+        cutIdx = i;
+        break;
+      }
+      i += tagMatch[0].length;
+      continue;
+    }
+    nonTagSeen++;
+    i++;
+    if (nonTagSeen >= strippedPrefixLen) {
+      cutIdx = i;
+      break;
+    }
+  }
+  return withoutBidi.slice(cutIdx).trim();
 }
 
 function normalizeDigits(str: string): string {
@@ -110,12 +144,17 @@ function matchSingleOptionPrefix(rawLine: string): OptionLineMatch | null {
   const line = stripBidiControls(rawLine).trimStart();
   if (!line || line.startsWith("[[TABLE]]")) return null;
 
+  const getRestFromMatch = (fullLen: number, capturedRest: string) => {
+    const prefixLen = fullLen - capturedRest.length;
+    return extractPreservedRest(rawLine, prefixLen);
+  };
+
   // Star/asterisk marking answer key: "*A. ...", "**A.** ...", "A*. ..."
   const starLatin = line.match(
     /^\*{1,2}\s*\[?\(?([A-E])\)?\]?\s*[\.\)\-:]?\s*(.*)$/i
   ) || line.match(/^\(?([A-E])\)?\*\s*[\.\)\-:]\s*(.*)$/i);
   if (starLatin) {
-    const rest = starLatin[2].replace(/^\*{1,2}\s*/, "").trim();
+    const rest = getRestFromMatch(line.length, starLatin[2]).replace(/^\*{1,2}\s*/, "").trim();
     return { key: starLatin[1].toUpperCase() as OpsiKey, rest, isStarred: true };
   }
 
@@ -129,7 +168,7 @@ function matchSingleOptionPrefix(rawLine: string): OptionLineMatch | null {
   if (latinMatch) {
     return {
       key: latinMatch[1].toUpperCase() as OpsiKey,
-      rest: (latinMatch[2] || "").trim(),
+      rest: getRestFromMatch(line.length, latinMatch[2] || ""),
       isStarred: false,
     };
   }
@@ -141,7 +180,11 @@ function matchSingleOptionPrefix(rawLine: string): OptionLineMatch | null {
   if (arabicStar) {
     const mapped = ARABIC_OPT_TO_LATIN[arabicStar[1]];
     if (mapped) {
-      return { key: mapped, rest: (arabicStar[2] || "").trim(), isStarred: true };
+      return {
+        key: mapped,
+        rest: getRestFromMatch(line.length, arabicStar[2] || ""),
+        isStarred: true,
+      };
     }
   }
 
@@ -151,7 +194,11 @@ function matchSingleOptionPrefix(rawLine: string): OptionLineMatch | null {
   if (arabicMatch) {
     const mapped = ARABIC_OPT_TO_LATIN[arabicMatch[1]];
     if (mapped) {
-      return { key: mapped, rest: (arabicMatch[2] || "").trim(), isStarred: false };
+      return {
+        key: mapped,
+        rest: getRestFromMatch(line.length, arabicMatch[2] || ""),
+        isStarred: false,
+      };
     }
   }
 
@@ -217,13 +264,10 @@ function matchQuestionStart(rawLine: string): { num: number | null; rest: string
     const num = parseInt(qMatch[1], 10);
     // Avoid mistaking standalone percentages or years like "2024:" unless small question number (1..300)
     if (num >= 1 && num <= 300) {
-      // Recover rest preserving original characters (not digit-normalized body if Arabic numbers inside body!)
-      const origPrefixMatch = clean.match(
-        /^(?:(?:Soal\s*(?:No\.?)?\s*|No\.?\s*|س\s*)?)[0-9٠-٩۰-۹]{1,3}\s*(?:[\.\)\:]|\.\-)\s*(.*)$/i
-      );
+      const prefixLen = digitNorm.length - qMatch[2].length;
       return {
         num,
-        rest: origPrefixMatch ? origPrefixMatch[1].trim() : qMatch[2].trim(),
+        rest: extractPreservedRest(rawLine, prefixLen),
         isExplicitSeparator: false,
       };
     }

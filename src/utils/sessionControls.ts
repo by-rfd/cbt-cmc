@@ -1,5 +1,5 @@
-import { getDB, setDB, syncSingleSession } from "../firebaseConfig";
-import { HasilUjian, Mapel, SesiSiswa, Soal } from "../types";
+import { getDB, setDB, syncSingleSession, loadSoalForMapel, isSameStudentIdentity } from "../firebaseConfig";
+import { HasilUjian, JawabanDetailItem, Mapel, SesiSiswa, Soal } from "../types";
 
 export interface ForceSubmitOutcome {
   siswaNama: string;
@@ -11,16 +11,15 @@ export interface ForceSubmitOutcome {
 
 /**
  * Forces a student's exam session to finish immediately ("Selesai")
- * and records an accurate score computed from their recorded answers (`jawabanSiswa`).
+ * and records an accurate score + per-question detail computed from their recorded answers (`jawabanSiswa`).
  */
-export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): ForceSubmitOutcome | null {
+export async function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Promise<ForceSubmitOutcome | null> {
   if (!sessionTarget) return null;
 
   const allSessions: SesiSiswa[] = getDB.sessions();
   const existingIdx = allSessions.findIndex((s) => s.id === sessionTarget.id);
   const ses: SesiSiswa = existingIdx !== -1 ? allSessions[existingIdx] : sessionTarget;
 
-  const allSoal = getDB.soal() as Soal[];
   const allMapel = getDB.mapel() as Mapel[];
   const matchedMapel = allMapel.find(
     (m) =>
@@ -28,6 +27,21 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
       m.nama.trim().toLowerCase() === (ses.mapelNama || "").trim().toLowerCase()
   );
   const resolvedMapelId = ses.mapelId || matchedMapel?.id || "";
+
+  let allSoal = getDB.soal() as Soal[];
+  if (
+    resolvedMapelId &&
+    (allSoal.length === 0 ||
+      (ses.questionIds &&
+        ses.questionIds.length > 0 &&
+        !allSoal.some((q) => q.id === ses.questionIds![0])))
+  ) {
+    const loaded = await loadSoalForMapel(resolvedMapelId, true);
+    if (loaded.length > 0) {
+      allSoal = getDB.soal() as Soal[];
+      if (allSoal.length === 0) allSoal = loaded;
+    }
+  }
 
   // Reconstruct exact ordered question list if questionIds was stored
   let orderedQuestions: Soal[] = [];
@@ -47,12 +61,21 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
   const answers = ses.jawabanSiswa || {};
 
   let benar = 0;
+  const jawabanDetail: JawabanDetailItem[] = [];
   if (orderedQuestions.length > 0) {
     orderedQuestions.forEach((q, idx) => {
-      const ans = answers[idx];
-      if (ans && ans === q.kunci) {
+      const ans = (answers[idx] || "").toString().trim().toUpperCase();
+      const isCorrect = Boolean(ans && ans === q.kunci);
+      if (isCorrect) {
         benar++;
       }
+      jawabanDetail.push({
+        soalId: q.id,
+        nomor: idx + 1,
+        jawaban: ans,
+        kunci: q.kunci,
+        benar: isCorrect,
+      });
     });
   }
 
@@ -67,25 +90,34 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
     siswaKelas: ses.siswaKelas,
     mapelId: resolvedMapelId || undefined,
     mapelNama: ses.mapelNama || matchedMapel?.nama || "Ujian Utama",
+    jadwalId: ses.jadwalId || undefined,
     totalSoal: denominator,
     benar,
     salah,
     nilai,
     tanggalSelesai: new Date().toLocaleString("id-ID"),
     status: "Selesai",
+    jawabanDetail: jawabanDetail.length > 0 ? jawabanDetail : undefined,
   };
 
-  // Replace any older result for this student + mapel atomically without clobbering other students' rows
+  // Replace any older result for this exact student + mapel atomically without clobbering same-name students
   const prevHasil: HasilUjian[] = getDB.hasil();
   const oldMatchingIds = prevHasil
-    .filter(
-      (h) =>
-        (h.siswaNisn === ses.id ||
-          (h.siswaNama || "").trim().toLowerCase() === (ses.siswaNama || "").trim().toLowerCase()) &&
-        (h.mapelNama || "").trim().toLowerCase() === (resultRecord.mapelNama || "").trim().toLowerCase()
-    )
+    .filter((h) => {
+      const sameStudent = isSameStudentIdentity(
+        { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas },
+        { nisn: ses.id, nama: ses.siswaNama, kelas: ses.siswaKelas }
+      );
+      if (!sameStudent) return false;
+      const sameJadwal = h.jadwalId && ses.jadwalId ? h.jadwalId === ses.jadwalId : true;
+      const sameMapel =
+        (h.mapelId && resolvedMapelId && h.mapelId === resolvedMapelId) ||
+        (h.mapelNama || "").trim().toLowerCase() === (resultRecord.mapelNama || "").trim().toLowerCase();
+      return sameMapel && sameJadwal;
+    })
     .map((h) => h.id);
-  setDB.upsertHasil(resultRecord, oldMatchingIds);
+
+  await setDB.upsertHasil(resultRecord, oldMatchingIds, { keepalive: true });
 
   const updatedSession: SesiSiswa = {
     ...ses,
@@ -94,7 +126,7 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
     lastUpdated: new Date().toISOString(),
   };
 
-  syncSingleSession(updatedSession);
+  await syncSingleSession(updatedSession, { force: true, keepalive: true });
 
   return {
     siswaNama: ses.siswaNama,
@@ -112,19 +144,20 @@ export function executeForceSubmitSession(sessionTarget: SesiSiswa | any): Force
 export async function executeResetStudentSession(sessionTarget: SesiSiswa | any): Promise<void> {
   if (!sessionTarget) return;
 
-  // 1. Delete matching HasilUjian entries (so unified monitor & student select-exam do not remain "Selesai")
+  // 1. Delete matching HasilUjian entries strictly by NISN (fallback nama+kelas when NISN missing)
   const allHasil: HasilUjian[] = getDB.hasil();
   const targetNisn = sessionTarget.id;
-  const targetNameLower = (sessionTarget.siswaNama || "").trim().toLowerCase();
   const targetMapelLower = (sessionTarget.mapelNama || "").trim().toLowerCase();
 
   const matchingHasilIds = allHasil
     .filter((h) => {
       if (sessionTarget.hasilDocId && h.id === sessionTarget.hasilDocId) return true;
-      const sameStudent =
-        (h.siswaNisn && h.siswaNisn === targetNisn) ||
-        (targetNameLower && (h.siswaNama || "").trim().toLowerCase() === targetNameLower);
+      const sameStudent = isSameStudentIdentity(
+        { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas },
+        { nisn: targetNisn, nama: sessionTarget.siswaNama, kelas: sessionTarget.siswaKelas }
+      );
       if (!sameStudent) return false;
+      if (sessionTarget.jadwalId && h.jadwalId && h.jadwalId !== sessionTarget.jadwalId) return false;
       if (!targetMapelLower) return true;
       return (h.mapelNama || "").trim().toLowerCase() === targetMapelLower;
     })
@@ -134,6 +167,6 @@ export async function executeResetStudentSession(sessionTarget: SesiSiswa | any)
     await setDB.deleteSelectedHasil(matchingHasilIds, allHasil);
   }
 
-  // 2. Delete SesiSiswa permanently from local + Cloud Firestore
+  // 2. Delete SesiSiswa permanently from local + Supabase
   await setDB.deleteSession(targetNisn);
 }

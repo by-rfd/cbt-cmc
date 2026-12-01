@@ -10,6 +10,9 @@ import {
   forceSyncNow,
   syncSingleSession,
   setSyncMode,
+  isSameStudentIdentity,
+  rotateTokensOnServer,
+  getServerNowMs,
   SyncStatus,
 } from "../firebaseConfig";
 import {
@@ -56,9 +59,13 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
   const [activeMenu, setActiveMenu] = useState<"token" | "monitoring" | "jadwal">("jadwal");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [selectedRuang, setSelectedRuang] = useState<string>("all");
-  const [monitorSelectedJadwalId, setMonitorSelectedJadwalId] = useState<string>("all");
+  const [monitorSelectedJadwalId, setMonitorSelectedJadwalId] = useState<string>("active");
+  const [monitorSelectedKelas, setMonitorSelectedKelas] = useState<string>("all");
   const [monitorSelectedStatus, setMonitorSelectedStatus] = useState<"all" | "mengerjakan" | "selesai" | "infraction">("all");
   const [monitorSearchQuery, setMonitorSearchQuery] = useState<string>("");
+  const [jadwalSearchQuery, setJadwalSearchQuery] = useState<string>("");
+  const [jadwalDateFilter, setJadwalDateFilter] = useState<string>("");
+  const [tokenSearchQuery, setTokenSearchQuery] = useState<string>("");
   const [copiedIndex, setCopiedIndex] = useState<string | null>(null);
   const [confirmModal, setConfirmModal] = useState<{
     title: string;
@@ -69,6 +76,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
   const [dbState, setDbState] = useState({
     kelas: getDB.kelas(), // List of Ruang (Room)
+    kelasAkademik: getDB.kelasAkademik(),
     mapel: getDB.mapel(),
     siswa: getDB.siswa(),
     soal: getDB.soal(),
@@ -85,12 +93,13 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(getSyncStatus());
   const [showAllTokens, setShowAllTokens] = useState(false);
 
-  // Synchronize with database observers & activate staff sync mode
+  // Synchronize with database observers & activate lightweight pengawas sync mode (no 800-soal payload)
   useEffect(() => {
-    setSyncMode("staff");
+    setSyncMode("pengawas");
     const unsub = subscribeToDB(() => {
       setDbState({
         kelas: getDB.kelas(),
+        kelasAkademik: getDB.kelasAkademik(),
         mapel: getDB.mapel(),
         siswa: getDB.siswa(),
         soal: getDB.soal(),
@@ -126,9 +135,9 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
     return token;
   };
 
-  // Sync token rotation local simulation timer (10 Minutes)
-  const [secondsRemaining, setSecondsRemaining] = useState(600); // 10 minutes = 600s
-  const [timerProgress, setTimerProgress] = useState(100);
+  // Server-synchronized token clock tick (prevents device clock skew & multi-tab drift)
+  const [serverNowTick, setServerNowTick] = useState<number>(() => getServerNowMs());
+  const lastAutoTokenEnsureRef = React.useRef(0);
 
   const currentSupervisor = dbState.pengawas.find(
     (p) => (p.username || "").trim().toLowerCase() === pengawasUser.trim().toLowerCase()
@@ -139,59 +148,51 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
   useEffect(() => {
     const interval = setInterval(() => {
-      setSecondsRemaining((prev) => {
-        if (prev <= 1) {
-          const st = getSyncStatus();
-          const currentToks = getDB.tokens();
-          const allExpired = currentToks.length === 0 || currentToks.every((t) => !t.expiresAt || t.expiresAt <= Date.now());
-          if (st.cloudReady && !st.quotaExceeded && allExpired && getDB.jadwal().length > 0) {
-            rotateAllTokens();
-          }
-          return 600;
-        }
-        return prev - 1;
-      });
+      setServerNowTick(getServerNowMs());
     }, 1000);
-
     return () => clearInterval(interval);
   }, []);
 
-  useEffect(() => {
-    setTimerProgress((secondsRemaining / 600) * 100);
-  }, [secondsRemaining]);
+  const uniqueActiveTokens = Array.from(new Map(dbState.tokens.map((t) => [t.id, t])).values());
+  const nextTokenExpiryMs = uniqueActiveTokens.reduce((minExp, tok) => {
+    if (typeof tok.expiresAt === "number" && tok.expiresAt > 0) {
+      return minExp === 0 ? tok.expiresAt : Math.min(minExp, tok.expiresAt);
+    }
+    return minExp;
+  }, 0);
+  const secondsRemaining =
+    uniqueActiveTokens.length === 0 || nextTokenExpiryMs === 0
+      ? 600
+      : Math.max(0, Math.min(600, Math.floor((nextTokenExpiryMs - serverNowTick) / 1000)));
+  const timerProgress = Math.max(0, Math.min(100, (secondsRemaining / 600) * 100));
 
-  const rotateAllTokens = () => {
-    const activeExams = getDB.jadwal();
-    const mapels = getDB.mapel();
-    const updatedTokens: TokenUjian[] = [];
-
-    activeExams.forEach((exam) => {
-      const matchMapel = mapels.find((m) => m.id === exam.mapelId);
-      const mapelNama = matchMapel ? matchMapel.nama : "Ujian CBT";
-      const randomToken = generateToken4L2N();
-
-      updatedTokens.push({
-        id: exam.mapelId,
-        mapelNama,
-        token: randomToken,
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 10 * 60 * 1000,
-      });
-    });
-
-    setDB.tokens(updatedTokens);
+  const getTokenSecondsRemaining = (tok?: TokenUjian | null) => {
+    if (!tok || typeof tok.expiresAt !== "number") return 0;
+    return Math.max(0, Math.floor((tok.expiresAt - serverNowTick) / 1000));
   };
 
-  const handleManualTokenRotation = (mapelId: string) => {
-    const currentTokens = [...getDB.tokens()];
-    const index = currentTokens.findIndex((t) => t.id === mapelId);
-    if (index !== -1) {
-      const randomToken = generateToken4L2N();
-      currentTokens[index].token = randomToken;
-      currentTokens[index].createdAt = Date.now();
-      currentTokens[index].expiresAt = Date.now() + 10 * 60 * 1000;
-      setDB.tokens(currentTokens);
+  useEffect(() => {
+    if (!syncStatus.cloudReady || syncStatus.quotaExceeded) return;
+    const activeJadwal = dbState.jadwal;
+    if (activeJadwal.length === 0) return;
+
+    const tokenMap = new Map(dbState.tokens.map((t) => [t.id, t]));
+    const nowServer = getServerNowMs();
+    const hasMissingOrExpired = activeJadwal.some((j) => {
+      if (!j.mapelId) return false;
+      const tok = tokenMap.get(j.mapelId);
+      return !tok || !tok.token || !tok.expiresAt || tok.expiresAt <= nowServer;
+    });
+
+    if (hasMissingOrExpired && Date.now() - lastAutoTokenEnsureRef.current > 5000) {
+      lastAutoTokenEnsureRef.current = Date.now();
+      rotateTokensOnServer({ force: false });
     }
+  }, [syncStatus.cloudReady, syncStatus.quotaExceeded, dbState.jadwal, dbState.tokens, serverNowTick]);
+
+  const handleManualTokenRotation = async (mapelId: string) => {
+    await rotateTokensOnServer({ force: true, mapelIds: [mapelId] });
+    setServerNowTick(getServerNowMs());
   };
 
   const formatTimeMinutes = (totalSeconds: number) => {
@@ -219,8 +220,8 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
       title: "Submit Paksa Ujian Siswa",
       message: `Apakah Anda yakin ingin melakukan Submit Paksa untuk "${targetObj.siswaNama}"? Ujian siswa akan langsung berakhir (${targetObj.jawabanTerisi || 0}/${targetObj.totalSoal || 0} terjawab) dan nilainya otomatis terekap.`,
       isDanger: true,
-      onConfirm: () => {
-        executeForceSubmitSession(targetObj);
+      onConfirm: async () => {
+        await executeForceSubmitSession(targetObj);
       },
     });
   };
@@ -255,38 +256,101 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
     });
   };
 
-  // Unified session data: combines live sessions and completed results so completed students never vanish
+  // School timezone today string & current minute-of-day helper
+  const getSchoolClock = () => {
+    const tzMap: Record<string, string> = {
+      WIB: "Asia/Jakarta",
+      WITA: "Asia/Makassar",
+      WIT: "Asia/Jayapura",
+    };
+    const tz = tzMap[dbState.konfig.zonaWaktu || "WIB"] || "Asia/Jakarta";
+    const now = new Date();
+    const todayStr = now.toLocaleDateString("en-CA", { timeZone: tz });
+    const hmStr = now.toLocaleTimeString("en-GB", {
+      timeZone: tz,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const [hh, mm] = hmStr.split(":").map((v) => parseInt(v, 10) || 0);
+    return { todayStr, nowMinutes: hh * 60 + mm };
+  };
+
+  // Unified session data: combines live sessions and completed results with strict NISN identity + Ruang CBT mapping
   const unifiedMonitorList = React.useMemo(() => {
     const sessionMap = new Map<string, any>();
 
-    dbState.sessions.forEach((ses) => {
-      const matchHasil = dbState.hasil.find(
-        (h) =>
-          (h.siswaNisn === ses.id || (h.siswaNama || "").toLowerCase() === (ses.siswaNama || "").toLowerCase()) &&
-          (!h.mapelNama || !ses.mapelNama || h.mapelNama.toLowerCase() === ses.mapelNama.toLowerCase())
+    const resolveStudentRoom = (nisn?: string, nama?: string, kelas?: string, fallbackRuangId?: string) => {
+      const matched = dbState.siswa.find((s) =>
+        isSameStudentIdentity(
+          { nisn: s.nisn || s.id, nama: s.nama, kelas: s.kelas },
+          { nisn, nama, kelas }
+        )
       );
+      const ruangId = matched?.kelasId || fallbackRuangId || "";
+      const ruangNama = dbState.kelas.find((k) => k.id === ruangId)?.nama || "Belum Diplot";
+      return { ruangId, ruangNama, matched };
+    };
+
+    dbState.sessions.forEach((ses) => {
+      const matchHasil = dbState.hasil.find((h) => {
+        const sameStu = isSameStudentIdentity(
+          { nisn: ses.id, nama: ses.siswaNama, kelas: ses.siswaKelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        );
+        if (!sameStu) return false;
+        if (h.jadwalId && ses.jadwalId && h.jadwalId !== ses.jadwalId) return false;
+        const sameMapel =
+          (h.mapelId && ses.mapelId && h.mapelId === ses.mapelId) ||
+          !h.mapelNama ||
+          !ses.mapelNama ||
+          h.mapelNama.toLowerCase() === ses.mapelNama.toLowerCase();
+        return sameMapel;
+      });
+      const { ruangId, ruangNama } = resolveStudentRoom(ses.id, ses.siswaNama, ses.siswaKelas, ses.siswaKelasId);
       sessionMap.set(ses.id, {
         ...ses,
+        ruangId,
+        ruangNama,
         hasilDocId: matchHasil?.id,
         nilai: matchHasil ? matchHasil.nilai : undefined,
         benar: matchHasil ? matchHasil.benar : undefined,
         salah: matchHasil ? matchHasil.salah : undefined,
-        waktuSelesai: matchHasil ? matchHasil.tanggalSelesai : (ses.status === "Selesai" ? (ses.lastUpdated ? new Date(ses.lastUpdated).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "Selesai") : undefined),
+        waktuSelesai: matchHasil
+          ? matchHasil.tanggalSelesai
+          : ses.status === "Selesai"
+          ? ses.lastUpdated
+            ? new Date(ses.lastUpdated).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+            : "Selesai"
+          : undefined,
       });
     });
 
     dbState.hasil.forEach((h) => {
-      const isAlreadyInMap = Array.from(sessionMap.values()).some(
-        (s) =>
-          (s.id === h.siswaNisn || (s.siswaNama || "").toLowerCase() === (h.siswaNama || "").toLowerCase()) &&
-          (!h.mapelNama || !s.mapelNama || s.mapelNama.toLowerCase() === h.mapelNama.toLowerCase())
-      );
+      const isAlreadyInMap = Array.from(sessionMap.values()).some((s) => {
+        const sameStu = isSameStudentIdentity(
+          { nisn: s.id, nama: s.siswaNama, kelas: s.siswaKelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        );
+        if (!sameStu) return false;
+        if (h.jadwalId && s.jadwalId && h.jadwalId !== s.jadwalId) return false;
+        const sameMapel =
+          (h.mapelId && s.mapelId && h.mapelId === s.mapelId) ||
+          !h.mapelNama ||
+          !s.mapelNama ||
+          h.mapelNama.toLowerCase() === s.mapelNama.toLowerCase();
+        return sameMapel;
+      });
       if (!isAlreadyInMap) {
+        const { ruangId, ruangNama } = resolveStudentRoom(h.siswaNisn, h.siswaNama, h.siswaKelas);
         sessionMap.set(`h_${h.id}`, {
           id: h.siswaNisn || h.id,
           hasilDocId: h.id,
+          jadwalId: h.jadwalId,
           siswaNama: h.siswaNama,
           siswaKelas: h.siswaKelas,
+          ruangId,
+          ruangNama,
           mapelId: h.mapelId,
           mapelNama: h.mapelNama,
           status: "Selesai",
@@ -307,7 +371,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
     });
 
     return Array.from(sessionMap.values());
-  }, [dbState.sessions, dbState.hasil]);
+  }, [dbState.sessions, dbState.hasil, dbState.siswa, dbState.kelas]);
 
   const getProctorTitle = () => {
     return pengawasUser.toUpperCase() === "PENGAWAS" 
@@ -525,9 +589,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                   ? "Menyimpan..."
                   : getBackendProvider() === "supabase"
                   ? "Supabase Online"
-                  : getBackendProvider() === "firestore"
-                  ? "Firestore Online"
-                  : "Menyinkronkan..."}
+                  : "Menghubungkan Supabase..."}
               </span>
               <button
                 type="button"
@@ -589,7 +651,30 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
         <AnimatePresence mode="wait">
           {/* MENU 0: JADWAL MENGAWAS */}
-          {activeMenu === "jadwal" && (
+          {activeMenu === "jadwal" && (() => {
+            const { todayStr } = getSchoolClock();
+            const q = jadwalSearchQuery.trim().toLowerCase();
+            const filteredMySchedules = mySchedules.filter((jn) => {
+              if (jadwalDateFilter && jn.tanggal !== jadwalDateFilter) return false;
+              if (q) {
+                const mName = (dbState.mapel.find((m) => m.id === jn.mapelId)?.nama || "").toLowerCase();
+                const rName = (dbState.kelas.find((k) => k.id === jn.ruangId)?.nama || "").toLowerCase();
+                const sesiStr = (jn.sesi || "").toLowerCase();
+                if (!mName.includes(q) && !rName.includes(q) && !sesiStr.includes(q)) return false;
+              }
+              return true;
+            });
+            const filteredAllJadwal = dbState.jadwal.filter((jad) => {
+              if (jadwalDateFilter && jad.tanggal !== jadwalDateFilter) return false;
+              if (q) {
+                const mName = (dbState.mapel.find((m) => m.id === jad.mapelId)?.nama || "").toLowerCase();
+                const kelasStr = (jad.kelasIds || []).join(" ").toLowerCase();
+                if (!mName.includes(q) && !kelasStr.includes(q)) return false;
+              }
+              return true;
+            });
+
+            return (
             <motion.div
               key="jadwal"
               initial={{ opacity: 0, y: 15 }}
@@ -614,6 +699,49 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                 <p>Berikut adalah rincian plot penugasan ruang CBT serta jadwal ujian madrasah yang sedang berjalan.</p>
               </div>
 
+              {/* Filter Bar Jadwal Mengawas & Ujian */}
+              <div className="bg-slate-50/80 p-3.5 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={jadwalSearchQuery}
+                    onChange={(e) => setJadwalSearchQuery(e.target.value)}
+                    placeholder="Cari mapel, ruang, atau kelas..."
+                    className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+                <input
+                  type="date"
+                  value={jadwalDateFilter}
+                  onChange={(e) => setJadwalDateFilter(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none focus:border-amber-500"
+                />
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setJadwalDateFilter(todayStr)}
+                    className={`flex-1 py-2 px-3 rounded-xl text-[11px] font-extrabold border cursor-pointer transition ${
+                      jadwalDateFilter === todayStr
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                    }`}
+                  >
+                    Hari Ini
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setJadwalDateFilter("");
+                      setJadwalSearchQuery("");
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl text-[11px] font-bold bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 cursor-pointer transition"
+                  >
+                    Semua
+                  </button>
+                </div>
+              </div>
+
               {mySchedules.length === 0 ? (
                 <div className="p-4 bg-amber-50/70 border border-amber-200 rounded-2xl text-xs text-amber-800 space-y-1">
                   <p className="font-extrabold uppercase tracking-wide flex items-center gap-1.5">
@@ -627,10 +755,15 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
               ) : (
                 <div className="space-y-3">
                   <h4 className="text-[11px] font-black uppercase tracking-wider text-amber-700">
-                    Plot Ruang Jaga Anda ({mySchedules.length})
+                    Plot Ruang Jaga Anda ({filteredMySchedules.length})
                   </h4>
+                  {filteredMySchedules.length === 0 ? (
+                    <div className="p-5 text-center bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-400 italic">
+                      Tidak ada jadwal jaga Anda yang sesuai filter tanggal/pencarian ini.
+                    </div>
+                  ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {mySchedules.map((jn) => {
+                    {filteredMySchedules.map((jn) => {
                       const mName = dbState.mapel.find((m) => m.id === jn.mapelId)?.nama || "Unknown Mapel";
                       const mCode = dbState.mapel.find((m) => m.id === jn.mapelId)?.kode || "";
                       const rName = dbState.kelas.find((k) => k.id === jn.ruangId)?.nama || "Unknown Ruang";
@@ -695,6 +828,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                       );
                     })}
                   </div>
+                  )}
                 </div>
               )}
 
@@ -702,24 +836,24 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
               <div className="space-y-3 pt-2 border-t border-slate-200">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h4 className="text-[11px] font-black uppercase tracking-wider text-slate-600">
-                    Jadwal Ujian Madrasah Aktif ({dbState.jadwal.length})
+                    Jadwal Ujian Madrasah ({filteredAllJadwal.length})
                   </h4>
                   <button
                     type="button"
                     onClick={() => setActiveMenu("token")}
                     className="text-[11px] font-extrabold text-[#0666AE] hover:underline cursor-pointer"
                   >
-                    Lihat Semua Token →
+                    Lihat Token Hari Ini →
                   </button>
                 </div>
 
-                {dbState.jadwal.length === 0 ? (
+                {filteredAllJadwal.length === 0 ? (
                   <div className="p-6 text-center bg-slate-50 border border-slate-200 rounded-2xl text-xs text-slate-400 italic">
-                    Belum ada jadwal ujian CBT yang dirilis Admin.
+                    Tidak ada jadwal ujian CBT yang sesuai filter saat ini.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {dbState.jadwal.map((jad) => {
+                    {filteredAllJadwal.map((jad) => {
                       const mapelObj = dbState.mapel.find((m) => m.id === jad.mapelId);
                       const matchedToken = dbState.tokens.find((t) => t.id === jad.mapelId);
                       return (
@@ -743,10 +877,10 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                               Kelas: <span className="text-slate-700 font-bold">{jad.kelasIds?.join(", ") || "Semua Kelas"}</span>
                             </p>
                           </div>
-                          {matchedToken && (
+                          {matchedToken && jad.tanggal === todayStr && (
                             <div className="p-2 bg-white border border-amber-200 rounded-xl flex items-center justify-between gap-2">
                               <div>
-                                <span className="text-[9px] font-bold text-slate-400 uppercase block">Token Ujian</span>
+                                <span className="text-[9px] font-bold text-slate-400 uppercase block">Token Ujian Hari Ini</span>
                                 <span className="font-mono font-black text-base text-[#0666AE] tracking-wider">{matchedToken.token}</span>
                               </div>
                               <button
@@ -765,15 +899,41 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                 )}
               </div>
             </motion.div>
-          )}
-
-          {/* MENU 1: TOKEN UJIAN */}
-          {activeMenu === "token" && (() => {
-            const assignedTokens = dbState.tokens.filter((tok) =>
-              mySchedules.some((jn) => jn.mapelId === tok.id)
             );
-            const effectiveShowAll = showAllTokens || mySchedules.length === 0 || assignedTokens.length === 0;
-            const filteredTokens = effectiveShowAll ? dbState.tokens : assignedTokens;
+          })()}
+
+          {/* MENU 1: TOKEN UJIAN (HANYA UJIAN HARI INI UNTUK PENGAWAS) */}
+          {activeMenu === "token" && (() => {
+            const { todayStr } = getSchoolClock();
+            const todayJadwals = dbState.jadwal.filter((j) => j.tanggal === todayStr);
+            const todayMapelIds = new Set(todayJadwals.map((j) => j.mapelId));
+            const todayTokens = Array.from(
+              new Map(
+                dbState.tokens
+                  .filter((tok) => todayMapelIds.has(tok.id))
+                  .map((t) => [t.id, t])
+              ).values()
+            );
+
+            const myTodaySchedules = mySchedules.filter((jn) => !jn.tanggal || jn.tanggal === todayStr);
+            const assignedTodayTokens = todayTokens.filter((tok) =>
+              myTodaySchedules.some((jn) => jn.mapelId === tok.id)
+            );
+            const effectiveShowAll =
+              showAllTokens || myTodaySchedules.length === 0 || assignedTodayTokens.length === 0;
+            const baseTodayTokens = effectiveShowAll ? todayTokens : assignedTodayTokens;
+
+            const tQuery = tokenSearchQuery.trim().toLowerCase();
+            const filteredTokens = baseTodayTokens.filter((tok) => {
+              if (!tQuery) return true;
+              const matchedJadwals = todayJadwals.filter((j) => j.mapelId === tok.id);
+              const targetClasses = matchedJadwals.flatMap((j) => j.kelasIds || []).join(" ").toLowerCase();
+              return (
+                (tok.mapelNama || "").toLowerCase().includes(tQuery) ||
+                (tok.token || "").toLowerCase().includes(tQuery) ||
+                targetClasses.includes(tQuery)
+              );
+            });
 
             return (
               <motion.div
@@ -785,32 +945,51 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                 className="space-y-6 text-left"
               >
                 <div className="flex flex-wrap justify-between items-center gap-2 pb-2 border-b border-slate-200">
-                  <h3 className="text-xs font-black uppercase tracking-widest text-slate-500">
-                    TOKEN UJIAN AKTIF SAAT INI
-                  </h3>
-                  {mySchedules.length > 0 && assignedTokens.length > 0 && (
+                  <div>
+                    <h3 className="text-xs font-black uppercase tracking-widest text-slate-500">
+                      TOKEN UJIAN HARI INI ({todayStr})
+                    </h3>
+                    <p className="text-[10.5px] text-slate-400 font-semibold mt-0.5">
+                      Menampilkan khusus mata pelajaran yang dijadwalkan ujian hari ini saja.
+                    </p>
+                  </div>
+                  {myTodaySchedules.length > 0 && assignedTodayTokens.length > 0 && (
                     <button
                       type="button"
                       onClick={() => setShowAllTokens((p) => !p)}
                       className="text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg px-2.5 py-1 font-bold cursor-pointer"
                     >
-                      {showAllTokens ? "Hanya Token Ruang Saya" : "Tampilkan Semua Token"}
+                      {showAllTokens ? "Hanya Token Ruang Saya" : "Tampilkan Semua Mapel Hari Ini"}
                     </button>
                   )}
                 </div>
 
-                <div className="bg-amber-50/50 border border-amber-200/80 p-4 rounded-xl text-xs text-amber-800 leading-relaxed font-semibold mb-2">
+                <div className="bg-amber-50/50 border border-amber-200/80 p-4 rounded-xl text-xs text-amber-800 leading-relaxed font-semibold">
                   <p className="flex items-center gap-1.5 font-bold mb-1">
                     <AlertTriangle size={15} />
                     <span>Informasi Autentikasi Ruang Pengawasan:</span>
                   </p>
-                  <span>Bagikan Kode Token rilis di bawah ini kepada siswa di ruang ujian yang Anda awasi. Token dapat di-refresh jika diperlukan dan akan diperbarui berkala setiap 10 menit.</span>
+                  <span>Bagikan Kode Token rilis di bawah ini kepada siswa untuk ujian hari ini. Token diperbarui otomatis setiap 10 menit.</span>
+                </div>
+
+                {/* Search Filter Token */}
+                <div className="relative max-w-md">
+                  <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={tokenSearchQuery}
+                    onChange={(e) => setTokenSearchQuery(e.target.value)}
+                    placeholder="Cari nama mapel, kelas target, atau kode token..."
+                    className="w-full pl-8 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-amber-500"
+                  />
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                   {filteredTokens.length === 0 ? (
                     <div className="col-span-full p-10 text-center bg-slate-50 border border-slate-200 rounded-2xl italic text-slate-400 font-medium w-full text-xs">
-                      Belum ada token ujian yang dirilis untuk jadwal hari ini.
+                      {todayJadwals.length === 0
+                        ? `Tidak ada ujian yang dijadwalkan untuk hari ini (${todayStr}).`
+                        : "Belum ada token ujian yang cocok dengan pencarian Anda untuk hari ini."}
                     </div>
                   ) : (
                     filteredTokens.map((tok) => (
@@ -821,11 +1000,11 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                         <div className="flex justify-between items-start gap-2">
                           <div className="text-left min-w-0">
                             <span className="text-[10px] font-mono font-black text-amber-700 bg-amber-50 border border-amber-100 px-2.5 py-0.5 rounded-lg uppercase tracking-wider">
-                              AKTIF
+                              UJIAN HARI INI
                             </span>
                             <h4 className="font-extrabold text-slate-800 text-sm mt-2 line-clamp-2">{tok.mapelNama}</h4>
                             {(() => {
-                              const matchedJadwals = dbState.jadwal.filter((j) => j.mapelId === tok.id);
+                              const matchedJadwals = todayJadwals.filter((j) => j.mapelId === tok.id);
                               const allTargetClasses = Array.from(
                                 new Set(matchedJadwals.flatMap((j) => j.kelasIds || []))
                               );
@@ -867,7 +1046,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
                         <div className="flex justify-between text-[10px] text-slate-400 font-semibold font-mono">
                           <span>Kadaluarsa</span>
-                          <span>{new Date(tok.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({formatTimeMinutes(secondsRemaining)})</span>
+                          <span>{new Date(tok.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} ({formatTimeMinutes(getTokenSecondsRemaining(tok))})</span>
                         </div>
                       </div>
                     ))
@@ -879,38 +1058,75 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
           {/* MENU 2: LIVE MONITORING */}
           {activeMenu === "monitoring" && (() => {
-            const activeJadwalObj = monitorSelectedJadwalId !== "all" 
-              ? dbState.jadwal.find((j) => j.id === monitorSelectedJadwalId) 
-              : null;
+            const { todayStr, nowMinutes } = getSchoolClock();
+            const toMin = (hhmm?: string) => {
+              const [h, m] = (hhmm || "00:00").split(":").map((v) => parseInt(v, 10) || 0);
+              return h * 60 + m;
+            };
+            const todayJadwals = dbState.jadwal.filter((j) => j.tanggal === todayStr);
+            const runningNowJadwals = todayJadwals.filter(
+              (j) => nowMinutes >= toMin(j.jamMulai) && nowMinutes <= toMin(j.jamSelesai)
+            );
+            const activeScopeJadwals = runningNowJadwals.length > 0 ? runningNowJadwals : todayJadwals;
 
-            // 1. Filter by Jadwal / Sesi / Mapel
-            const filteredByJadwal = unifiedMonitorList.filter((item) => {
-              if (!activeJadwalObj) return true;
-              const matchMapel = dbState.mapel.find((m) => m.id === activeJadwalObj.mapelId);
+            const matchesSingleJadwal = (item: any, j: JadwalUjian) => {
+              if (item.jadwalId) {
+                return item.jadwalId === j.id;
+              }
+              const matchMapel = dbState.mapel.find((m) => m.id === j.mapelId);
               const targetMapelNama = matchMapel ? matchMapel.nama.toLowerCase() : "";
-
-              const mapelMatch = !item.mapelNama || (targetMapelNama && item.mapelNama.toLowerCase().includes(targetMapelNama));
+              const mapelMatch =
+                (item.mapelId && item.mapelId === j.mapelId) ||
+                Boolean(targetMapelNama && (item.mapelNama || "").toLowerCase().includes(targetMapelNama));
               let kelasMatch = true;
-              if (activeJadwalObj.kelasIds && activeJadwalObj.kelasIds.length > 0) {
-                kelasMatch = activeJadwalObj.kelasIds.some(
-                  (k) => (item.siswaKelas || "").toLowerCase().includes(k.toLowerCase())
+              if (j.kelasIds && j.kelasIds.length > 0) {
+                kelasMatch = j.kelasIds.some((k) =>
+                  (item.siswaKelas || "").toLowerCase().includes(k.toLowerCase())
                 );
               }
-              return mapelMatch || kelasMatch;
+              return mapelMatch && kelasMatch;
+            };
+
+            const activeJadwalObj =
+              monitorSelectedJadwalId !== "all" &&
+              monitorSelectedJadwalId !== "active" &&
+              monitorSelectedJadwalId !== "today"
+                ? dbState.jadwal.find((j) => j.id === monitorSelectedJadwalId) || null
+                : null;
+
+            // 1. Filter by Jadwal / Sesi / Mapel (defaults to current active/today session so old sessions auto-reset)
+            const filteredByJadwal = unifiedMonitorList.filter((item) => {
+              if (monitorSelectedJadwalId === "all") return true;
+              if (monitorSelectedJadwalId === "today") {
+                if (todayJadwals.length === 0) return item.status === "Mengerjakan";
+                return todayJadwals.some((j) => matchesSingleJadwal(item, j));
+              }
+              if (monitorSelectedJadwalId === "active") {
+                if (activeScopeJadwals.length === 0) return item.status === "Mengerjakan";
+                return activeScopeJadwals.some((j) => matchesSingleJadwal(item, j));
+              }
+              if (!activeJadwalObj) return true;
+              return matchesSingleJadwal(item, activeJadwalObj);
             });
 
-            // 2. Filter by Ruang (matches either siswa's assigned Ruang CBT or academic class string)
+            // 2. Filter by Ruang CBT (using student's mapped ruangId first!)
             const filteredByRuang = filteredByJadwal.filter((item) => {
-              if (selectedRuang === "all") return true;
-              const matchRoomName = dbState.kelas.find((k) => k.id === selectedRuang)?.nama || "";
-              const matchedStudent = dbState.siswa.find(
-                (s) =>
-                  s.nisn === item.id ||
-                  s.id === item.id ||
-                  (s.nama || "").trim().toLowerCase() === (item.siswaNama || "").trim().toLowerCase()
-              );
-              if (matchedStudent && matchedStudent.kelasId === selectedRuang) return true;
-              return Boolean(matchRoomName) && (item.siswaKelas || "").toLowerCase() === matchRoomName.toLowerCase();
+              if (selectedRuang !== "all") {
+                const matchRoomName = dbState.kelas.find((k) => k.id === selectedRuang)?.nama || "";
+                if (item.ruangId) {
+                  if (item.ruangId !== selectedRuang) return false;
+                } else {
+                  if (!matchRoomName || (item.siswaKelas || "").toLowerCase() !== matchRoomName.toLowerCase()) {
+                    return false;
+                  }
+                }
+              }
+              if (monitorSelectedKelas !== "all") {
+                if ((item.siswaKelas || "").toLowerCase() !== monitorSelectedKelas.toLowerCase()) {
+                  return false;
+                }
+              }
+              return true;
             });
 
             // Status counts
@@ -932,7 +1148,8 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                 const matchName = (item.siswaNama || "").toLowerCase().includes(q);
                 const matchId = (item.id || "").toLowerCase().includes(q);
                 const matchKelas = (item.siswaKelas || "").toLowerCase().includes(q);
-                if (!matchName && !matchId && !matchKelas) return false;
+                const matchRuang = (item.ruangNama || "").toLowerCase().includes(q);
+                if (!matchName && !matchId && !matchKelas && !matchRuang) return false;
               }
               return true;
             });
@@ -954,7 +1171,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                       <span>SITUASI KEAMANAN DIGITAL RUANG UJIAN</span>
                     </h3>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Memantau aktivitas ujian peserta aktif dan catatan peserta yang sudah selesai mengumpulkan.
+                      Otomatis menampilkan sesi ujian yang sedang berlangsung hari ini (reset otomatis saat masuk sesi baru).
                     </p>
                   </div>
                   <div className="text-xs flex items-center gap-1.5 text-slate-600 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 font-bold">
@@ -965,9 +1182,9 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                   </div>
                 </div>
 
-                {/* Filter Controls: Sesi/Jadwal, Ruang, & Search */}
+                {/* Filter Controls: Sesi/Jadwal, Ruang CBT, Kelas, & Search */}
                 <div className="bg-slate-50/80 p-3.5 sm:p-4 rounded-2xl border border-slate-200 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     {/* Sesi & Jadwal Selector */}
                     <div>
                       <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
@@ -978,7 +1195,9 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                         onChange={(e) => setMonitorSelectedJadwalId(e.target.value)}
                         className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500 cursor-pointer"
                       >
-                        <option value="all">Semua Sesi & Mata Pelajaran</option>
+                        <option value="active">Sesi Berlangsung Sekarang (Otomatis)</option>
+                        <option value="today">Semua Sesi Hari Ini ({todayStr})</option>
+                        <option value="all">Semua Riwayat Sesi</option>
                         {dbState.jadwal.map((j) => {
                           const matchMapel = dbState.mapel.find((m) => m.id === j.mapelId);
                           const mapelNama = matchMapel ? matchMapel.nama : "Ujian CBT";
@@ -991,19 +1210,39 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                       </select>
                     </div>
 
-                    {/* Ruang Selector */}
+                    {/* Ruang CBT Selector */}
                     <div>
                       <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
-                        Filter Ruang Ujian:
+                        Filter Ruang Ujian CBT:
                       </label>
                       <select
                         value={selectedRuang}
                         onChange={(e) => setSelectedRuang(e.target.value)}
                         className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500 cursor-pointer"
                       >
-                        <option value="all">Semua Ruang</option>
+                        <option value="all">Semua Ruang CBT</option>
                         {dbState.kelas.map((r) => (
                           <option key={r.id} value={r.id}>{r.nama}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Kelas Akademik Selector */}
+                    <div>
+                      <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
+                        Filter Kelas Siswa:
+                      </label>
+                      <select
+                        value={monitorSelectedKelas}
+                        onChange={(e) => setMonitorSelectedKelas(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-amber-500 cursor-pointer"
+                      >
+                        <option value="all">Semua Kelas</option>
+                        {Array.from(new Set([
+                          ...dbState.kelasAkademik.map((ka) => ka.nama),
+                          ...dbState.siswa.map((s) => s.kelas),
+                        ])).filter(Boolean).map((kName) => (
+                          <option key={kName} value={kName}>{kName}</option>
                         ))}
                       </select>
                     </div>
@@ -1102,21 +1341,22 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                         Tidak ada siswa yang cocok dengan filter sesi/ruang/status ini.
                       </p>
                       <p className="text-xs text-slate-400">
-                        {monitorSelectedJadwalId !== "all" || selectedRuang !== "all" || monitorSelectedStatus !== "all" || monitorSearchQuery
-                          ? "Cobalah untuk mengubah opsi filter sesi jadwal atau reset ke Semua."
+                        {monitorSelectedJadwalId !== "all" || selectedRuang !== "all" || monitorSelectedKelas !== "all" || monitorSelectedStatus !== "all" || monitorSearchQuery
+                          ? "Cobalah ubah filter sesi ke Semua Riwayat atau reset filter."
                           : "Aktivitas pengerjaan siswa akan otomatis muncul secara live di sini saat siswa memulai ujian."}
                       </p>
-                      {(monitorSelectedJadwalId !== "all" || selectedRuang !== "all" || monitorSelectedStatus !== "all" || monitorSearchQuery) && (
+                      {(monitorSelectedJadwalId !== "all" || selectedRuang !== "all" || monitorSelectedKelas !== "all" || monitorSelectedStatus !== "all" || monitorSearchQuery) && (
                         <button
                           onClick={() => {
                             setMonitorSelectedJadwalId("all");
                             setSelectedRuang("all");
+                            setMonitorSelectedKelas("all");
                             setMonitorSelectedStatus("all");
                             setMonitorSearchQuery("");
                           }}
                           className="px-4 py-2 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-xs font-bold text-amber-700 transition cursor-pointer shadow-sm"
                         >
-                          Reset Semua Filter
+                          Tampilkan Semua Riwayat & Reset Filter
                         </button>
                       )}
                     </div>
@@ -1128,7 +1368,7 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
 
                       return (
                         <div
-                          key={ses.id}
+                          key={`${ses.id}_${ses.mapelId || ""}`}
                           className={`p-4 sm:p-5 rounded-2xl flex flex-col justify-between space-y-3.5 border transition-all ${
                             isBlocked
                               ? "bg-red-50/80 border-red-200 shadow-[0_4px_15px_rgba(239,68,68,0.06)]"
@@ -1140,10 +1380,17 @@ export default function PengawasPortal({ onLogout, pengawasUser }: PengawasPorta
                           }`}
                         >
                           <div className="text-left space-y-1">
-                            <div className="flex justify-between items-center">
-                              <span className="font-extrabold text-slate-500 text-[10px] bg-slate-100/90 rounded-md px-2 py-0.5 border border-slate-200">
-                                {ses.siswaKelas || "Kelas Siswa"}
-                              </span>
+                            <div className="flex flex-wrap justify-between items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className="font-extrabold text-slate-600 text-[10px] bg-slate-100/90 rounded-md px-2 py-0.5 border border-slate-200">
+                                  {ses.siswaKelas || "Kelas Siswa"}
+                                </span>
+                                {ses.ruangNama && (
+                                  <span className="font-extrabold text-amber-800 text-[10px] bg-amber-50 rounded-md px-2 py-0.5 border border-amber-200">
+                                    {ses.ruangNama}
+                                  </span>
+                                )}
+                              </div>
                               <span
                                 className={`px-2.5 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-wider ${
                                   isBlocked

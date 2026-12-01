@@ -447,6 +447,12 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
         const uEl = rPr ? getFirstChildByLocalName(rPr, "u") : null;
         const uVal = uEl ? (getAttr(uEl, "val") || "single") : "";
         const isUnderlined = Boolean(uEl && uVal && uVal !== "none");
+        const bEl = rPr ? getFirstChildByLocalName(rPr, "b") : null;
+        const bVal = bEl ? (getAttr(bEl, "val") || "true").toLowerCase() : "";
+        const isBold = Boolean(bEl && bVal !== "false" && bVal !== "0" && bVal !== "none");
+        const iEl = rPr ? getFirstChildByLocalName(rPr, "i") : null;
+        const iVal = iEl ? (getAttr(iEl, "val") || "true").toLowerCase() : "";
+        const isItalic = Boolean(iEl && iVal !== "false" && iVal !== "0" && iVal !== "none");
 
         let runText = "";
         for (let i = 0; i < el.childNodes.length; i++) {
@@ -470,6 +476,12 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
             formatted = `$^{${runText}}$`;
           } else if (vertAlign === "subscript") {
             formatted = `$_{${runText}}$`;
+          }
+          if (isBold) {
+            formatted = `[[B]]${formatted}[[/B]]`;
+          }
+          if (isItalic) {
+            formatted = `[[I]]${formatted}[[/I]]`;
           }
           if (isUnderlined) {
             formatted = `[[U]]${formatted}[[/U]]`;
@@ -527,18 +539,20 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
       }
     }
 
-    // Merge adjacent underlined runs cleanly and tidy whitespace boundaries
+    // Merge adjacent formatting runs cleanly and tidy whitespace boundaries
     lineAcc = lineAcc
       .replace(/\[\[\/U\]\]\[\[U\]\]/g, "")
-      .replace(/\[\[U\]\](\s+)\[\[\/U\]\]/g, "$1")
-      .replace(/\[\[U\]\](\s+)/g, "$1[[U]]")
-      .replace(/(\s+)\[\[\/U\]\]/g, "[[/U]]$1")
-      .replace(/\[\[U\]\]\[\[\/U\]\]/g, "");
+      .replace(/\[\[\/B\]\]\[\[B\]\]/g, "")
+      .replace(/\[\[\/I\]\]\[\[I\]\]/g, "")
+      .replace(/\[\[([UBI])\]\](\s+)\[\[\/\1\]\]/g, "$2")
+      .replace(/\[\[([UBI])\]\](\s+)/g, "$2[[$1]]")
+      .replace(/(\s+)\[\[\/([UBI])\]\]/g, "[[/$2]]$1")
+      .replace(/\[\[([UBI])\]\]\[\[\/\1\]\]/g, "");
 
     const cleaned = lineAcc.replace(/[ ]{2,}/g, " ").trim();
     if (!cleaned) return "";
     // Avoid doubling prefix if teacher already typed "1." or "A." manually alongside Word numbering
-    const prefixCheck = cleaned.replace(/\[\[\/?U\]\]/g, "");
+    const prefixCheck = cleaned.replace(/\[\[\/?[UBI]\]\]/g, "");
     if (prefix && /^(?:\d+[\.\)]|[0-9\u0660-\u0669]+[\.\)]|[A-E][\.\)]|[أبجدهـ][\.\)])/i.test(prefixCheck)) {
       return cleaned;
     }
@@ -616,13 +630,15 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
     return matrix;
   };
 
+  const stripFmt = (s: string) => s.replace(/\[\[\/?[UBI]\]\]/g, "");
+
   const isOptionCellStrict = (text: string) => {
-    const clean = text.replace(/\[\[\/?U\]\]/g, "").trim();
+    const clean = stripFmt(text).trim();
     return /^(?:[\(\[]?[A-E][\)\]]?[\.\)\:]|[أبجدهـ][\.\)\:])\s+/i.test(clean);
   };
 
   const isQuestionNumCell = (text: string) => {
-    const clean = normalizeArabicDigits(text.replace(/\[\[\/?U\]\]/g, "").trim());
+    const clean = normalizeArabicDigits(stripFmt(text).trim());
     return /^(?:(?:Soal|No)\.?\s*)?\d{1,3}[\.\)]?$/i.test(clean);
   };
 
@@ -635,7 +651,7 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
       const singleCell = matrix[0][0];
       const hasOptionsOrNum =
         /(?:^|\n)\s*(?:[\(\[]?[A-E][\)\]]?[\.\)\:]|[أبجدهـ][\.\)\:]|\d{1,3}[\.\)])\s+/m.test(
-          singleCell.replace(/\[\[\/?U\]\]/g, "")
+          stripFmt(singleCell)
         );
       if (hasOptionsOrNum) {
         return [singleCell];
@@ -643,7 +659,7 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
     }
 
     // Check header keywords in row 0
-    const row0Lower = matrix[0].map((c) => c.replace(/\[\[\/?U\]\]/g, "").trim().toLowerCase());
+    const row0Lower = matrix[0].map((c) => stripFmt(c).trim().toLowerCase());
     const hasQuestionHeader =
       row0Lower.some((c) => /^(?:soal|pertanyaan|butir(\s*soal)?)$/.test(c)) ||
       (row0Lower.some((c) => /^no\.?$/.test(c)) &&
@@ -657,14 +673,14 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
       const row = matrix[r];
       let rowHasOpt = false;
       for (const cell of row) {
-        if (isOptionCellStrict(cell) || /(?:^|\n)\s*(?:A|B|أ|ب)[\.\)\:]\s+/m.test(cell.replace(/\[\[\/?U\]\]/g, ""))) {
+        if (isOptionCellStrict(cell) || /(?:^|\n)\s*(?:A|B|أ|ب)[\.\)\:]\s+/m.test(stripFmt(cell))) {
           optionCellCount++;
           rowHasOpt = true;
         }
       }
       if (rowHasOpt) rowsWithOptionInside++;
       if (row.length >= 2 && isQuestionNumCell(row[0])) {
-        const col1 = row[1].replace(/\[\[\/?U\]\]/g, "").trim();
+        const col1 = stripFmt(row[1]).trim();
         if (rowHasOpt || row.length >= 5 || /[?؟]\s*$/.test(col1)) {
           numberedRowsWithQuestionShape++;
         }
@@ -693,19 +709,19 @@ export async function parseDocxSoalFile(file: File): Promise<DocxParseOutput> {
         const nonEmpty = row.filter((c) => c.trim().length > 0);
         if (nonEmpty.length === 0) continue;
 
-        const firstClean = normalizeArabicDigits(row[0].replace(/\[\[\/?U\]\]/g, "").trim());
+        const firstClean = normalizeArabicDigits(stripFmt(row[0]).trim());
         if (row.length >= 2 && isQuestionNumCell(row[0])) {
           const numMatch = firstClean.match(/\d{1,3}/);
           const qNum = numMatch ? numMatch[0] : firstClean.replace(/[\.\)]$/, "");
           const restFirst = row[1].trim();
-          const startsWithNum = /^\d{1,3}[\.\)]/.test(normalizeArabicDigits(restFirst.replace(/\[\[\/?U\]\]/g, "")));
+          const startsWithNum = /^\d{1,3}[\.\)]/.test(normalizeArabicDigits(stripFmt(restFirst)));
           lines.push(startsWithNum ? restFirst : `${qNum}. ${restFirst}`);
 
           const tailCols = row.slice(2).map((c) => c.trim()).filter(Boolean);
           // Check if tail columns are unprefixed options (A, B, C, D, [E], [Kunci])
           const tailAlreadyPrefixed = tailCols.some((c) => isOptionCellStrict(c));
           if (!tailAlreadyPrefixed && tailCols.length >= 2 && row.length >= 5) {
-            const lastCol = tailCols[tailCols.length - 1].replace(/\[\[\/?U\]\]/g, "").trim();
+            const lastCol = stripFmt(tailCols[tailCols.length - 1]).trim();
             const hasTrailingKey =
               tailCols.length >= 5 && /^[A-Eأبجدهـ]$/i.test(lastCol);
             const optCols = hasTrailingKey ? tailCols.slice(0, -1) : tailCols;

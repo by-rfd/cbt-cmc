@@ -30,10 +30,10 @@ export function hasArabicText(text: string): boolean {
  */
 export function getLineDirection(line: string): "rtl" | "ltr" {
   const cleaned = (line || "")
-    .replace(/\[\[\/?(?:U|TABLE|ROW|CELL|BR)\]\]|<\/?u>/gi, " ")
+    .replace(/\[\[\/?(?:U|B|I|TABLE|ROW|CELL|BR)\]\]|<\/?(?:u|b|strong|i|em)>/gi, " ")
     .replace(MATH_STRIP_REGEX, " ")
-    // Strip leading question/option prefixes such as "1.", "(1)", "١.", "A.", "أ."
-    .replace(/^\s*(?:\(?[0-9\u0660-\u0669A-Za-z\u0621-\u064A]\s*[.)\]:-]\s*)+/, "")
+    // Strip leading question/option prefixes such as "1.", "10.", "(1)", "١.", "A.", "أ."
+    .replace(/^\s*(?:\(?[0-9\u0660-\u0669]{1,3}\s*[.)\]:-]\s*|\(?[A-Za-z\u0621-\u064A]\s*[.)\]:-]\s*)+/, "")
     .trim();
 
   if (!cleaned) return "ltr";
@@ -193,11 +193,32 @@ function buildParagraphs(segments: Segment[]): Paragraph[] {
   return paragraphs;
 }
 
-function renderInlineBidiText(content: string, lineDir: "rtl" | "ltr"): React.ReactNode {
+interface InlineFormatState {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+}
+
+function buildFormatClassName(fmt: InlineFormatState): string {
+  const classes: string[] = [];
+  if (fmt.bold) classes.push("font-extrabold");
+  if (fmt.italic) classes.push("italic");
+  if (fmt.underline) classes.push("arabic-underline");
+  return classes.join(" ");
+}
+
+function renderInlineBidiText(
+  content: string,
+  lineDir: "rtl" | "ltr",
+  fmt: InlineFormatState
+): React.ReactNode {
   if (!content) return null;
+  const fmtClass = buildFormatClassName(fmt);
 
   if (lineDir === "ltr") {
-    if (!hasArabicText(content)) return content;
+    if (!hasArabicText(content)) {
+      return fmtClass ? <span className={fmtClass}>{content}</span> : content;
+    }
 
     const nodes: React.ReactNode[] = [];
     let lastIdx = 0;
@@ -207,14 +228,25 @@ function renderInlineBidiText(content: string, lineDir: "rtl" | "ltr"): React.Re
 
     while ((m = ARABIC_PHRASE_REGEX.exec(content)) !== null) {
       if (m.index > lastIdx) {
-        nodes.push(content.slice(lastIdx, m.index));
+        const plainChunk = content.slice(lastIdx, m.index);
+        nodes.push(
+          fmtClass ? (
+            <span key={`txt-${keyIdx++}`} className={fmtClass}>
+              {plainChunk}
+            </span>
+          ) : (
+            plainChunk
+          )
+        );
       }
       nodes.push(
         <span
           key={`ar-${keyIdx++}`}
           dir="rtl"
           style={{ unicodeBidi: "isolate" }}
-          className="font-arabic inline text-[1.18em] leading-[1.8] px-0.5 font-normal"
+          className={`font-arabic inline text-[1.18em] leading-[1.8] ${
+            fmt.bold ? "font-bold" : "font-normal"
+          } ${fmt.italic ? "italic" : ""} ${fmt.underline ? "arabic-underline" : ""}`}
         >
           {m[0]}
         </span>
@@ -223,14 +255,31 @@ function renderInlineBidiText(content: string, lineDir: "rtl" | "ltr"): React.Re
     }
 
     if (lastIdx < content.length) {
-      nodes.push(content.slice(lastIdx));
+      const tailChunk = content.slice(lastIdx);
+      nodes.push(
+        fmtClass ? (
+          <span key={`txt-${keyIdx++}`} className={fmtClass}>
+            {tailChunk}
+          </span>
+        ) : (
+          tailChunk
+        )
+      );
     }
 
     return nodes;
   }
 
   // lineDir === "rtl": isolate inline Latin/Indonesian phrases so punctuation & word order stay intact
-  if (!/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(content)) return content;
+  if (!/[A-Za-zÀ-ÖØ-öø-ÿ]/.test(content)) {
+    return fmtClass ? (
+      <span className={`font-arabic inline ${fmt.bold ? "font-bold" : ""} ${fmt.italic ? "italic" : ""} ${fmt.underline ? "arabic-underline" : ""}`}>
+        {content}
+      </span>
+    ) : (
+      content
+    );
+  }
 
   const nodes: React.ReactNode[] = [];
   let lastIdx = 0;
@@ -240,14 +289,26 @@ function renderInlineBidiText(content: string, lineDir: "rtl" | "ltr"): React.Re
 
   while ((m = LATIN_PHRASE_REGEX.exec(content)) !== null) {
     if (m.index > lastIdx) {
-      nodes.push(content.slice(lastIdx, m.index));
+      const arChunk = content.slice(lastIdx, m.index);
+      nodes.push(
+        fmtClass ? (
+          <span
+            key={`ar-${keyIdx++}`}
+            className={`inline ${fmt.bold ? "font-bold" : ""} ${fmt.italic ? "italic" : ""} ${fmt.underline ? "arabic-underline" : ""}`}
+          >
+            {arChunk}
+          </span>
+        ) : (
+          arChunk
+        )
+      );
     }
     nodes.push(
       <span
         key={`lat-${keyIdx++}`}
         dir="ltr"
         style={{ unicodeBidi: "isolate" }}
-        className="font-sans text-[0.84em] inline px-0.5"
+        className={`font-sans text-[0.84em] inline px-0.5 ${fmtClass}`}
       >
         {m[0]}
       </span>
@@ -256,7 +317,19 @@ function renderInlineBidiText(content: string, lineDir: "rtl" | "ltr"): React.Re
   }
 
   if (lastIdx < content.length) {
-    nodes.push(content.slice(lastIdx));
+    const tailChunk = content.slice(lastIdx);
+    nodes.push(
+      fmtClass ? (
+        <span
+          key={`ar-${keyIdx++}`}
+          className={`inline ${fmt.bold ? "font-bold" : ""} ${fmt.italic ? "italic" : ""} ${fmt.underline ? "arabic-underline" : ""}`}
+        >
+          {tailChunk}
+        </span>
+      ) : (
+        tailChunk
+      )
+    );
   }
 
   return nodes;
@@ -292,7 +365,11 @@ function renderLinePartsWithUnderline(
   lineDir: "rtl" | "ltr",
   pIdx: number
 ): React.ReactNode {
-  let underlined = false;
+  const fmt: InlineFormatState = {
+    bold: false,
+    italic: false,
+    underline: false,
+  };
   const out: React.ReactNode[] = [];
   let nodeCounter = 0;
 
@@ -300,9 +377,10 @@ function renderLinePartsWithUnderline(
     const seg = parts[sIdx];
     if (seg.type === "inline-math") {
       const katexNode = renderKatexSpan(seg.content, false, `im-${pIdx}-${sIdx}`);
+      const cls = buildFormatClassName(fmt);
       out.push(
-        underlined ? (
-          <span key={`um-${pIdx}-${nodeCounter++}`} className="underline decoration-[1.6px] underline-offset-4">
+        cls ? (
+          <span key={`um-${pIdx}-${nodeCounter++}`} className={cls}>
             {katexNode}
           </span>
         ) : (
@@ -312,30 +390,39 @@ function renderLinePartsWithUnderline(
       continue;
     }
 
-    const tokens = seg.content.split(/(\[\[U\]\]|\[\[\/U\]\]|<u>|<\/u>)/gi);
+    const tokens = seg.content.split(
+      /(\[\[(?:\/)?(?:U|B|I)\]\]|<\/?(?:u|b|strong|i|em)>)/gi
+    );
     for (const tok of tokens) {
       if (!tok) continue;
       const lower = tok.toLowerCase();
       if (lower === "[[u]]" || lower === "<u>") {
-        underlined = true;
+        fmt.underline = true;
         continue;
       }
       if (lower === "[[/u]]" || lower === "</u>") {
-        underlined = false;
+        fmt.underline = false;
         continue;
       }
-      const rendered = renderInlineBidiText(tok, lineDir);
+      if (lower === "[[b]]" || lower === "<b>" || lower === "<strong>") {
+        fmt.bold = true;
+        continue;
+      }
+      if (lower === "[[/b]]" || lower === "</b>" || lower === "</strong>") {
+        fmt.bold = false;
+        continue;
+      }
+      if (lower === "[[i]]" || lower === "<i>" || lower === "<em>") {
+        fmt.italic = true;
+        continue;
+      }
+      if (lower === "[[/i]]" || lower === "</i>" || lower === "</em>") {
+        fmt.italic = false;
+        continue;
+      }
+      const rendered = renderInlineBidiText(tok, lineDir, { ...fmt });
       out.push(
-        underlined ? (
-          <span
-            key={`ut-${pIdx}-${nodeCounter++}`}
-            className="underline decoration-[1.6px] underline-offset-4"
-          >
-            {rendered}
-          </span>
-        ) : (
-          <React.Fragment key={`pt-${pIdx}-${nodeCounter++}`}>{rendered}</React.Fragment>
-        )
+        <React.Fragment key={`pt-${pIdx}-${nodeCounter++}`}>{rendered}</React.Fragment>
       );
     }
   }

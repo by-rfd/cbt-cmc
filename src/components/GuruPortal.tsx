@@ -9,9 +9,10 @@ import {
   getBackendProvider,
   forceSyncNow,
   setSyncMode,
+  isSameStudentIdentity,
   SyncStatus,
 } from "../firebaseConfig";
-import { Soal, GuruAmpuan } from "../types";
+import { Soal, GuruAmpuan, HasilUjian } from "../types";
 import {
   BookOpen,
   Award,
@@ -55,6 +56,8 @@ import RichMathText, {
   isArabicDominant,
 } from "./RichMathText";
 import { sortSoalByWordOrder } from "../utils/examQuestionFilter";
+import SoalFormatToolbar from "./SoalFormatToolbar";
+import DetailJawabanModal from "./DetailJawabanModal";
 
 interface GuruPortalProps {
   onLogout: () => void;
@@ -75,6 +78,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
     kelas: getDB.kelas(),
     pengawas: getDB.pengawas(),
     jadwalNgawas: getDB.jadwalNgawas(),
+    sessions: getDB.sessions(),
   });
 
   // Keep synced with local observers & scope sync mode to guru (omits live student sessions)
@@ -92,6 +96,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
         kelas: getDB.kelas(),
         pengawas: getDB.pengawas(),
         jadwalNgawas: getDB.jadwalNgawas(),
+        sessions: getDB.sessions(),
       });
     });
     return () => {
@@ -190,6 +195,31 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
   const [opsiGambar, setOpsiGambar] = useState<Partial<Record<OpsiKey, string>>>({});
   const [soalKelasIds, setSoalKelasIds] = useState<string[]>([]);
   const lastScopedMapelRef = React.useRef<string>("");
+  const soalTeksRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const editGuruSoalTeksRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const opsiInputRefs = React.useMemo(
+    () => ({
+      A: React.createRef<HTMLInputElement>(),
+      B: React.createRef<HTMLInputElement>(),
+      C: React.createRef<HTMLInputElement>(),
+      D: React.createRef<HTMLInputElement>(),
+      E: React.createRef<HTMLInputElement>(),
+    }),
+    []
+  );
+  const editOpsiInputRefs = React.useMemo(
+    () => ({
+      A: React.createRef<HTMLInputElement>(),
+      B: React.createRef<HTMLInputElement>(),
+      C: React.createRef<HTMLInputElement>(),
+      D: React.createRef<HTMLInputElement>(),
+      E: React.createRef<HTMLInputElement>(),
+    }),
+    []
+  );
+  const [detailHasilTarget, setDetailHasilTarget] = useState<HasilUjian | null>(null);
+  const [jadwalSearch, setJadwalSearch] = useState("");
+  const [jadwalDateFilter, setJadwalDateFilter] = useState("");
 
   // Automatically sync soalMapel state so it is ALWAYS a valid ID representing a subject the teacher actually teaches
   useEffect(() => {
@@ -687,8 +717,11 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
     }
 
     const rows = filteredHasil.map((h, idx) => {
-      const matchSiswa = (dbState.siswa || []).find(
-        (s) => s.nisn === h.siswaNisn || s.nama.toLowerCase() === h.siswaNama.toLowerCase()
+      const matchSiswa = (dbState.siswa || []).find((s) =>
+        isSameStudentIdentity(
+          { nisn: s.nisn || s.id, nama: s.nama, kelas: s.kelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        )
       );
       return {
         "No": idx + 1,
@@ -773,6 +806,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
       }
 
       return {
+        rawTanggal: jn.tanggal || "",
         hari: formattedHari,
         tanggal: formattedTanggal,
         sesi: jn.sesi || "Sesi I",
@@ -1007,9 +1041,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                 ? "Menyimpan ke Cloud..."
                 : getBackendProvider() === "supabase"
                 ? "Tersinkron (Supabase)"
-                : getBackendProvider() === "firestore"
-                ? "Tersinkron (Firestore)"
-                : "Tersinkron Realtime"}
+                : "Menghubungkan Supabase..."}
             </span>
             <button
               type="button"
@@ -1217,12 +1249,20 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                   {soalInputMode === "individual" ? (
                     <form onSubmit={handleSaveSoal} className="space-y-4">
                       <div className="space-y-1">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <label className="text-[10px] text-slate-500 font-extrabold uppercase">
                             PERTANYAAN / TEKS SOAL (Dukung Arab RTL & Rumus $...$)
                           </label>
+                          <SoalFormatToolbar
+                            targetRef={soalTeksRef}
+                            value={soalTeks}
+                            onChange={setSoalTeks}
+                            compact
+                            label="Format:"
+                          />
                         </div>
                         <textarea
+                          ref={soalTeksRef}
                           dir="auto"
                           rows={3}
                           value={soalTeks}
@@ -1287,17 +1327,24 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                           const optImg = opsiGambar[o] || "";
                           return (
                             <div key={o} className="space-y-1.5 p-2 rounded-xl bg-slate-50/70 border border-slate-200/70">
-                              <div className="flex gap-2 items-center">
+                              <div className="flex flex-wrap gap-2 items-center">
                                 <span className="font-extrabold text-[#0666AE] w-4 font-mono">{o}</span>
                                 <input
+                                  ref={opsiInputRefs[o]}
                                   dir={isArabicDominant(opsi[o]) ? "rtl" : "ltr"}
                                   type="text"
                                   value={opsi[o]}
                                   onChange={(e) => setOpsi({ ...opsi, [o]: e.target.value })}
                                   placeholder={`Teks Opsi ${o} (kosongkan jika hanya gambar)...`}
-                                  className={`flex-1 p-1.5 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-[#0666AE] text-slate-800 bidi-plaintext ${
+                                  className={`flex-1 min-w-[140px] p-1.5 bg-white border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-[#0666AE] text-slate-800 bidi-plaintext ${
                                     hasArabicText(opsi[o]) ? "font-arabic text-sm" : ""
                                   }`}
+                                />
+                                <SoalFormatToolbar
+                                  targetRef={opsiInputRefs[o]}
+                                  value={opsi[o]}
+                                  onChange={(val) => setOpsi({ ...opsi, [o]: val })}
+                                  compact
                                 />
                                 <label
                                   className="px-2 py-1.5 bg-sky-50 hover:bg-sky-100 text-[#0666AE] border border-sky-200 rounded-lg text-[9px] font-extrabold cursor-pointer flex items-center gap-1 shrink-0 transition"
@@ -2201,7 +2248,7 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                         <th className="p-3.5 text-center">Skor Akhir</th>
                         <th className="p-3.5 text-center">Status Keamanan</th>
                         <th className="p-3.5 text-center">KKM (75)</th>
-                        <th className="p-3.5 text-center w-16">Aksi</th>
+                        <th className="p-3.5 text-center w-28">Aksi</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -2238,13 +2285,24 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                               </span>
                             </td>
                             <td className="p-3.5 text-center">
-                              <button
-                                onClick={() => handleDeleteHasil(h.id)}
-                                className="text-slate-400 hover:text-red-650 cursor-pointer p-1.5 rounded-lg hover:bg-red-50 transition-colors inline-block"
-                                title="Hapus Nilai"
-                              >
-                                <Trash2 size={13} />
-                              </button>
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => setDetailHasilTarget(h)}
+                                  className="text-[#0666AE] bg-sky-50 hover:bg-sky-100 border border-sky-200 cursor-pointer px-2 py-1 rounded-lg transition-colors inline-flex items-center gap-1 text-[10px] font-extrabold"
+                                  title="Lihat Detail Jawaban Per Nomor"
+                                >
+                                  <Eye size={12} />
+                                  <span>Detail</span>
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteHasil(h.id)}
+                                  className="text-slate-400 hover:text-red-650 cursor-pointer p-1.5 rounded-lg hover:bg-red-50 transition-colors inline-block"
+                                  title="Hapus Nilai"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         ))
@@ -2278,20 +2336,70 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
               <div className="grid grid-cols-1 md:grid-cols-12 gap-6">
                 {/* Timetable schedule cards */}
                 <div className="space-y-4 md:col-span-8">
-                  <h4 className="text-xs font-extrabold text-slate-700 uppercase pb-1 flex items-center gap-1.5">
-                    <Clock size={14} className="text-[#0666AE]" />
-                    ROSTER PENGAWASAN CBT HARIAN
-                  </h4>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                    <h4 className="text-xs font-extrabold text-slate-700 uppercase flex items-center gap-1.5">
+                      <Clock size={14} className="text-[#0666AE]" />
+                      ROSTER PENGAWASAN CBT HARIAN
+                    </h4>
+                  </div>
 
+                  {/* Filter Bar Jadwal Pengawas */}
+                  {proctorSchedule.length > 0 && (
+                    <div className="bg-slate-50 p-3 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                      <div className="relative">
+                        <Search size={13} className="absolute left-2.5 top-2.5 text-slate-400" />
+                        <input
+                          type="text"
+                          value={jadwalSearch}
+                          onChange={(e) => setJadwalSearch(e.target.value)}
+                          placeholder="Cari mapel / ruang / sesi..."
+                          className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-[#0666AE]"
+                        />
+                      </div>
+                      <input
+                        type="date"
+                        value={jadwalDateFilter}
+                        onChange={(e) => setJadwalDateFilter(e.target.value)}
+                        className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none focus:border-[#0666AE]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJadwalSearch("");
+                          setJadwalDateFilter("");
+                        }}
+                        className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-bold text-slate-600 cursor-pointer"
+                      >
+                        Reset Filter
+                      </button>
+                    </div>
+                  )}
+
+                  {(() => {
+                    const q = jadwalSearch.trim().toLowerCase();
+                    const filteredRoster = proctorSchedule.filter((ts) => {
+                      if (jadwalDateFilter && ts.rawTanggal !== jadwalDateFilter) return false;
+                      if (q) {
+                        const match =
+                          ts.mapel.toLowerCase().includes(q) ||
+                          ts.ruang.toLowerCase().includes(q) ||
+                          ts.sesi.toLowerCase().includes(q);
+                        if (!match) return false;
+                      }
+                      return true;
+                    });
+                    return (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                    {proctorSchedule.length === 0 ? (
+                    {filteredRoster.length === 0 ? (
                       <div className="col-span-full p-8 text-center bg-slate-50 border border-slate-205 rounded-2xl text-slate-400 italic font-medium">
-                        Belum ada penugasan atau plotting jadwal mengawas yang terdaftar untuk akun Guru Anda di Ruang CBT. 
+                        {proctorSchedule.length === 0
+                          ? "Belum ada penugasan atau plotting jadwal mengawas yang terdaftar untuk akun Guru Anda di Ruang CBT."
+                          : "Tidak ada jadwal mengawas yang sesuai dengan filter pencarian."}
                         <br />
                         <span className="text-[10px] text-slate-400 mt-1 block">Silakan hubungi Administrator untuk plotting ruang ujian atau nama Anda di dewan pengawas.</span>
                       </div>
                     ) : (
-                      proctorSchedule.map((ts, idx) => (
+                      filteredRoster.map((ts, idx) => (
                         <div
                           key={idx}
                           className="p-5 bg-slate-50/50 border border-slate-205 hover:border-[#0666AE]/30 hover:bg-white rounded-2xl space-y-3 text-left transition-all shadow-sm"
@@ -2322,6 +2430,8 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                       ))
                     )}
                   </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Proctor regulations cards */}
@@ -2383,8 +2493,18 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
 
               <form onSubmit={handleUpdateGuruSoal} className="p-6 space-y-4 max-h-[75vh] overflow-y-auto text-xs">
                 <div className="space-y-1">
-                  <label className="text-[10px] text-slate-500 font-extrabold uppercase my-1 block">Pertanyaan / Teks Soal</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 my-1">
+                    <label className="text-[10px] text-slate-500 font-extrabold uppercase block">Pertanyaan / Teks Soal</label>
+                    <SoalFormatToolbar
+                      targetRef={editGuruSoalTeksRef}
+                      value={editGuruSoalTeks}
+                      onChange={setEditGuruSoalTeks}
+                      compact
+                      label="Format:"
+                    />
+                  </div>
                   <textarea
+                    ref={editGuruSoalTeksRef}
                     rows={4}
                     dir="auto"
                     value={editGuruSoalTeks}
@@ -2513,17 +2633,24 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
                     const optImg = editGuruSoalOpsiGambar[o] || "";
                     return (
                       <div key={o} className="space-y-1.5 p-2 bg-white rounded-xl border border-slate-200">
-                        <div className="flex gap-2 items-center text-xs">
+                        <div className="flex flex-wrap gap-2 items-center text-xs">
                           <span className="font-extrabold text-[#0666AE] w-4 font-mono text-[11px]">{o}</span>
                           <input
+                            ref={editOpsiInputRefs[o]}
                             dir={isArabicDominant(editGuruSoalOpsi[o]) ? "rtl" : "ltr"}
                             type="text"
                             value={editGuruSoalOpsi[o]}
                             onChange={(e) => setEditGuruSoalOpsi({ ...editGuruSoalOpsi, [o]: e.target.value })}
                             placeholder={`Isi teks Opsi ${o} (atau unggah gambar)...`}
-                            className={`flex-1 p-2 bg-slate-50/70 border border-slate-200 rounded-xl text-xs focus:outline-none focus:border-[#0666AE] focus:bg-white bidi-plaintext ${
+                            className={`flex-1 min-w-[140px] p-2 bg-slate-50/70 border border-slate-200 rounded-xl text-xs focus:outline-none focus:border-[#0666AE] focus:bg-white bidi-plaintext ${
                               hasArabicText(editGuruSoalOpsi[o]) ? "font-arabic text-sm" : ""
                             }`}
+                          />
+                          <SoalFormatToolbar
+                            targetRef={editOpsiInputRefs[o]}
+                            value={editGuruSoalOpsi[o]}
+                            onChange={(val) => setEditGuruSoalOpsi({ ...editGuruSoalOpsi, [o]: val })}
+                            compact
                           />
                           <label className="px-2.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#0666AE] border border-sky-200 rounded-xl text-[9px] font-extrabold cursor-pointer flex items-center gap-1 shrink-0">
                             <ImageIcon size={12} />
@@ -2824,6 +2951,13 @@ export default function GuruPortal({ onLogout, guruUser }: GuruPortalProps) {
             </motion.div>
           </div>
         )}
+        {/* DETAIL JAWABAN SISWA MODAL */}
+        <DetailJawabanModal
+          hasil={detailHasilTarget}
+          allSoal={dbState.soal}
+          allSessions={dbState.sessions}
+          onClose={() => setDetailHasilTarget(null)}
+        />
       </main>
     </div>
   );

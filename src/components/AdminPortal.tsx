@@ -4,20 +4,18 @@ import {
   setDB,
   subscribeToDB,
   notifySync,
-  isFirebaseConfigured,
-  seedDefaultDataToFirebase,
   getSyncStatus,
   subscribeToSyncStatus,
   clearSyncError,
   getBackendProvider,
   forceSyncNow,
   setSyncMode,
-  getPreferredProvider,
-  setPreferredProvider,
   pushAllLocalDataToActiveBackend,
   getEgressStats,
   getActiveSupabaseHost,
-  ProviderPreference,
+  isSameStudentIdentity,
+  rotateTokensOnServer,
+  getServerNowMs,
   SyncStatus,
 } from "../firebaseConfig";
 import {
@@ -121,6 +119,8 @@ import RichMathText, {
   hasArabicText,
   isArabicDominant,
 } from "./RichMathText";
+import SoalFormatToolbar from "./SoalFormatToolbar";
+import DetailJawabanModal from "./DetailJawabanModal";
 
 interface AdminPortalProps {
   onLogout: () => void;
@@ -190,6 +190,16 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
   const [nilaiFilterMapel, setNilaiFilterMapel] = useState("");
   const [nilaiFilterKelas, setNilaiFilterKelas] = useState("");
   const [nilaiSearch, setNilaiSearch] = useState("");
+  const [detailHasilTarget, setDetailHasilTarget] = useState<HasilUjian | null>(null);
+
+  // Filter states for Jadwal Ujian, Jadwal Pengawas, and Token Ujian
+  const [jadwalFilterDate, setJadwalFilterDate] = useState("");
+  const [jadwalSearchQuery, setJadwalSearchQuery] = useState("");
+  const [ngawasFilterDate, setNgawasFilterDate] = useState("");
+  const [ngawasFilterRuang, setNgawasFilterRuang] = useState("all");
+  const [ngawasSearchQuery, setNgawasSearchQuery] = useState("");
+  const [tokenSearchQuery, setTokenSearchQuery] = useState("");
+  const [tokenFilterDate, setTokenFilterDate] = useState<"all" | "today">("all");
 
   // Filter states for Manajemen User (Siswa)
   const [filterSiswaKelas, setFilterSiswaKelas] = useState("");
@@ -277,33 +287,8 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     setOpenConfigJadwalId(jadwalId);
   };
 
-  // Firebase seeding / migration / database provider switch states
-  const [isSeeding, setIsSeeding] = useState(false);
-  const [seedError, setSeedError] = useState<string | null>(null);
-  const [seedSuccess, setSeedSuccess] = useState(false);
-  const [dbPref, setDbPref] = useState<ProviderPreference>(() => getPreferredProvider());
-  const [isSwitchingDb, setIsSwitchingDb] = useState(false);
+  // Supabase migration state
   const [isMigratingData, setIsMigratingData] = useState(false);
-
-  const handleSwitchDatabaseProvider = async (target: ProviderPreference) => {
-    if (isSwitchingDb) return;
-    setIsSwitchingDb(true);
-    try {
-      setDbPref(target);
-      await setPreferredProvider(target);
-      showToast(
-        target === "firestore"
-          ? "Database aktif dialihkan ke Google Cloud Firestore (Hemat Egress & Realtime)."
-          : target === "supabase"
-          ? "Mode dikunci ke Hanya Supabase (tidak akan beralih ke Firestore)."
-          : "Mode database dialihkan ke Otomatis (Supabase Proxy / Fallback Firestore)."
-      );
-    } catch (err: any) {
-      showToast(err?.message || "Gagal mengganti provider database.", "error");
-    } finally {
-      setIsSwitchingDb(false);
-    }
-  };
 
   const handleCopySupabaseSQL = async () => {
     const sql = [
@@ -334,7 +319,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       .join("\n\n");
     try {
       await navigator.clipboard.writeText(sql);
-      showToast("Skrip SQL 13 tabel + indeks hemat egress disalin! Tempel di SQL Editor Supabase baru lalu klik Run.");
+      showToast("Skrip SQL 13 tabel + indeks Supabase disalin! Tempel di SQL Editor Supabase lalu klik Run.");
     } catch {
       showToast("Gagal menyalin otomatis. Gunakan file supabase-schema.sql di proyek.", "error");
     }
@@ -343,47 +328,22 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
   const handleMigrateLocalDataToActiveDB = () => {
     const totalSummary = `${dbState.siswa.length} siswa, ${dbState.soal.length} soal, ${dbState.jadwal.length} jadwal, ${dbState.hasil.length} nilai`;
     triggerConfirm(
-      "Salin & Amankan Semua Data ke Database Aktif",
-      `Seluruh data lokal saat ini (${totalSummary}) akan dikirim dan diamankan ke database yang sedang aktif (${
-        getBackendProvider() === "supabase" ? "Supabase" : "Cloud Firestore"
-      }) tanpa menghapus data yang ada. Lanjutkan?`,
+      "Salin & Amankan Semua Data ke Supabase",
+      `Seluruh data lokal saat ini (${totalSummary}) akan dikirim dan diamankan ke server Supabase tanpa menghapus data yang ada. Lanjutkan?`,
       async () => {
         setIsMigratingData(true);
         try {
           const res = await pushAllLocalDataToActiveBackend();
           if (res.ok) {
-            showToast(`Berhasil mengamankan ${res.totalDocs} dokumen (${res.uploadedCollections} entitas) ke database aktif!`);
+            showToast(`Berhasil mengamankan ${res.totalDocs} dokumen (${res.uploadedCollections} entitas) ke Supabase!`);
           } else {
-            showToast(res.error || "Sebagian data gagal dikirim ke database.", "error");
+            showToast(res.error || "Sebagian data gagal dikirim ke Supabase.", "error");
           }
         } finally {
           setIsMigratingData(false);
         }
       },
       false
-    );
-  };
-
-  const handleConfigureFirebaseSeeding = () => {
-    triggerConfirm(
-      "Seeding Data Bawaan ke Cloud Firestore",
-      "PERINGATAN: Tindakan ini akan menimpa seluruh data saat ini dengan data contoh bawaan (seeding default). Apakah Anda yakin?",
-      async () => {
-        setIsSeeding(true);
-        setSeedError(null);
-        setSeedSuccess(false);
-        try {
-          await seedDefaultDataToFirebase();
-          setSeedSuccess(true);
-          showToast("Inisialisasi seeding data bawaan berhasil disimpan!");
-        } catch (err: any) {
-          setSeedError(err?.message || String(err));
-          showToast("Gagal inisialisasi data: " + (err?.message || String(err)), "error");
-        } finally {
-          setIsSeeding(false);
-        }
-      },
-      true
     );
   };
 
@@ -441,7 +401,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
             if (data.konfig) { setDB.konfig(data.konfig); restoredCount++; }
             if (Array.isArray(data.hasil)) { setDB.hasil(data.hasil); restoredCount++; }
 
-            showToast(`Pemulihan berhasil! ${restoredCount} entitas data disinkronkan ke Cloud Firestore.`);
+            showToast(`Pemulihan berhasil! ${restoredCount} entitas data disinkronkan ke server Supabase.`);
           } catch (err: any) {
             showToast("Gagal membaca berkas cadangan: " + (err.message || "Pastikan format file JSON valid."), "error");
           }
@@ -467,41 +427,53 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     return token;
   };
 
-  // Sync token rotation local simulation timer (10 Minutes)
-  const [timerProgress, setTimerProgress] = useState(100);
-  const [secondsRemaining, setSecondsRemaining] = useState(600); // 10 minutes = 600s
+  // Server-synchronized token clock tick (prevents device clock skew & multi-tab drift)
+  const [serverNowTick, setServerNowTick] = useState<number>(() => getServerNowMs());
+  const lastAutoTokenEnsureRef = React.useRef(0);
 
   useEffect(() => {
-    // Only generate missing initial tokens when cloud snapshot arrives; avoid automatic startup writes on existing tokens
-    if (syncStatus.cloudReady && !syncStatus.quotaExceeded) {
-      const currentTokens = getDB.tokens();
-      const activeJadwal = getDB.jadwal();
-      if (activeJadwal.length > 0 && currentTokens.length === 0) {
-        rotateAllTokens();
-      }
-    }
-
     const interval = setInterval(() => {
-      setSecondsRemaining((prev) => {
-        if (prev <= 1) {
-          const st = getSyncStatus();
-          const currentToks = getDB.tokens();
-          const allExpired = currentToks.length === 0 || currentToks.every((t) => !t.expiresAt || t.expiresAt <= Date.now());
-          if (st.cloudReady && !st.quotaExceeded && allExpired && getDB.jadwal().length > 0) {
-            rotateAllTokens();
-          }
-          return 600;
-        }
-        return prev - 1;
-      });
+      setServerNowTick(getServerNowMs());
     }, 1000);
-
     return () => clearInterval(interval);
-  }, [syncStatus.cloudReady]);
+  }, []);
+
+  const uniqueActiveTokens = Array.from(new Map(dbState.tokens.map((t) => [t.id, t])).values());
+  const nextTokenExpiryMs = uniqueActiveTokens.reduce((minExp, tok) => {
+    if (typeof tok.expiresAt === "number" && tok.expiresAt > 0) {
+      return minExp === 0 ? tok.expiresAt : Math.min(minExp, tok.expiresAt);
+    }
+    return minExp;
+  }, 0);
+  const secondsRemaining =
+    uniqueActiveTokens.length === 0 || nextTokenExpiryMs === 0
+      ? 600
+      : Math.max(0, Math.min(600, Math.floor((nextTokenExpiryMs - serverNowTick) / 1000)));
+  const timerProgress = Math.max(0, Math.min(100, (secondsRemaining / 600) * 100));
+
+  const getTokenSecondsRemaining = (tok?: TokenUjian | null) => {
+    if (!tok || typeof tok.expiresAt !== "number") return 0;
+    return Math.max(0, Math.floor((tok.expiresAt - serverNowTick) / 1000));
+  };
 
   useEffect(() => {
-    setTimerProgress((secondsRemaining / 600) * 100);
-  }, [secondsRemaining]);
+    if (!syncStatus.cloudReady || syncStatus.quotaExceeded) return;
+    const activeJadwal = dbState.jadwal;
+    if (activeJadwal.length === 0) return;
+
+    const tokenMap = new Map(dbState.tokens.map((t) => [t.id, t]));
+    const nowServer = getServerNowMs();
+    const hasMissingOrExpired = activeJadwal.some((j) => {
+      if (!j.mapelId) return false;
+      const tok = tokenMap.get(j.mapelId);
+      return !tok || !tok.token || !tok.expiresAt || tok.expiresAt <= nowServer;
+    });
+
+    if (hasMissingOrExpired && Date.now() - lastAutoTokenEnsureRef.current > 5000) {
+      lastAutoTokenEnsureRef.current = Date.now();
+      rotateTokensOnServer({ force: false });
+    }
+  }, [syncStatus.cloudReady, syncStatus.quotaExceeded, dbState.jadwal, dbState.tokens, serverNowTick]);
 
   // Auto-repair orphaned questions globally only after initial cloud load completes
   useEffect(() => {
@@ -541,38 +513,14 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     }
   }, [syncStatus.cloudReady, dbState.soal, dbState.mapel, dbState.guru]);
 
-  const rotateAllTokens = () => {
-    const activeExams = getDB.jadwal();
-    const mapels = getDB.mapel();
-    const updatedTokens: TokenUjian[] = [];
-
-    activeExams.forEach((exam) => {
-      const matchMapel = mapels.find((m) => m.id === exam.mapelId);
-      const mapelNama = matchMapel ? matchMapel.nama : "Ujian CBT";
-      const randomToken = generateToken4L2N();
-
-      updatedTokens.push({
-        id: exam.mapelId,
-        mapelNama,
-        token: randomToken,
-        createdAt: Date.now(),
-        expiresAt: Date.now() + 10 * 60 * 1000,
-      });
-    });
-
-    setDB.tokens(updatedTokens);
+  const rotateAllTokens = async () => {
+    await rotateTokensOnServer({ force: true });
+    setServerNowTick(getServerNowMs());
   };
 
-  const handleManualTokenRotation = (mapelId: string) => {
-    const currentTokens = [...getDB.tokens()];
-    const index = currentTokens.findIndex((t) => t.id === mapelId);
-    if (index !== -1) {
-      const randomToken = generateToken4L2N();
-      currentTokens[index].token = randomToken;
-      currentTokens[index].createdAt = Date.now();
-      currentTokens[index].expiresAt = Date.now() + 10 * 60 * 1000;
-      setDB.tokens(currentTokens);
-    }
+  const handleManualTokenRotation = async (mapelId: string) => {
+    await rotateTokensOnServer({ force: true, mapelIds: [mapelId] });
+    setServerNowTick(getServerNowMs());
   };
 
   const formatTimeMinutes = (totalSeconds: number) => {
@@ -645,7 +593,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus Ruang CBT ini? Data tidak dapat dipulihkan.",
       async () => {
         const ok = await setDB.deleteKelas(id);
-        showToast(ok ? "Ruang CBT berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Ruang CBT berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -712,7 +660,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus Mata Pelajaran ini? Semua relasi guru, soal, dan jadwal mapel bersangkutan akan terdampak.",
       async () => {
         const ok = await setDB.deleteMapel(id);
-        showToast(ok ? "Mata pelajaran berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Mata pelajaran berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -768,7 +716,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus Kelas Akademik ini? Data siswa yang terdaftar di kelas ini akan terpengaruh.",
       async () => {
         const ok = await setDB.deleteKelasAkademik(id);
-        showToast(ok ? "Kelas akademik berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Kelas akademik berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -869,7 +817,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus data siswa ini secara permanen dari server?",
       async () => {
         const ok = await setDB.deleteSiswa(id);
-        showToast(ok ? "Data siswa berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Data siswa berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1081,7 +1029,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus dewan guru ini secara permanen dari pangkalan data?",
       async () => {
         const ok = await setDB.deleteGuru(id);
-        showToast(ok ? "Data guru berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Data guru berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1164,7 +1112,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus dewan pengawas ini secara permanen beserta seluruh plotting jadwal jaganya?",
       async () => {
         const ok = await setDB.deletePengawas(id);
-        showToast(ok ? "Data pengawas berhasil dihapus permanen di server." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Data pengawas berhasil dihapus permanen di server." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1175,7 +1123,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "PERINGATAN BERSAMA: Apakah Anda yakin ingin menghapus SELURUH data siswa dari pangkalan data? Tindakan ini tidak dapat dibatalkan.",
       async () => {
         const ok = await setDB.deleteAllSiswa();
-        showToast(ok ? "Seluruh data siswa berhasil dihapus permanen." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Seluruh data siswa berhasil dihapus permanen." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1186,7 +1134,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "PERINGATAN BERSAMA: Apakah Anda yakin ingin menghapus SELURUH data dewan guru dari pangkalan data? Tindakan ini tidak dapat dibatalkan.",
       async () => {
         const ok = await setDB.deleteAllGuru();
-        showToast(ok ? "Seluruh data guru berhasil dihapus permanen." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Seluruh data guru berhasil dihapus permanen." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1197,7 +1145,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "PERINGATAN BERSAMA: Apakah Anda yakin ingin menghapus SELURUH data pengawas beserta jadwal jaganya? Tindakan ini tidak dapat dibatalkan.",
       async () => {
         const ok = await setDB.deleteAllPengawas();
-        showToast(ok ? "Seluruh data pengawas & jadwal berhasil dihapus permanen." : "Gagal menghapus di server Firestore (cek status kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Seluruh data pengawas & jadwal berhasil dihapus permanen." : "Gagal menghapus di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1278,7 +1226,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus plot jadwal jaga pengawas ini?",
       async () => {
         const ok = await setDB.deleteJadwalNgawas(id);
-        showToast(ok ? "Jadwal jaga pengawas berhasil dihapus permanen di server." : "Gagal menghapus jadwal pengawas di server Firestore (cek kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Jadwal jaga pengawas berhasil dihapus permanen di server." : "Gagal menghapus jadwal pengawas di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1333,6 +1281,30 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
   });
   const [editSoalOpsiGambar, setEditSoalOpsiGambar] = useState<Partial<Record<OpsiKey, string>>>({});
   const [editSoalKelasIds, setEditSoalKelasIds] = useState<string[]>([]);
+
+  // Text formatting refs for Bold / Italic / Underline toolbar
+  const inputSoalTeksRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const editSoalTeksRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const inputOpsiRefs = React.useMemo(
+    () => ({
+      A: React.createRef<HTMLInputElement>(),
+      B: React.createRef<HTMLInputElement>(),
+      C: React.createRef<HTMLInputElement>(),
+      D: React.createRef<HTMLInputElement>(),
+      E: React.createRef<HTMLInputElement>(),
+    }),
+    []
+  );
+  const editOpsiRefs = React.useMemo(
+    () => ({
+      A: React.createRef<HTMLInputElement>(),
+      B: React.createRef<HTMLInputElement>(),
+      C: React.createRef<HTMLInputElement>(),
+      D: React.createRef<HTMLInputElement>(),
+      E: React.createRef<HTMLInputElement>(),
+    }),
+    []
+  );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>, setImgUrl: (url: string) => void) => {
     const file = e.target.files?.[0];
@@ -1695,6 +1667,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     }
 
     setDB.jadwal(items);
+    rotateTokensOnServer({ force: false });
 
     // Reset fields
     setSchedKelas([]);
@@ -1745,7 +1718,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
       "Apakah Anda yakin ingin menghapus jadwal ujian ini?",
       async () => {
         const ok = await setDB.deleteJadwal(id);
-        showToast(ok ? "Jadwal ujian berhasil dihapus permanen di server." : "Gagal menghapus jadwal ujian di server Firestore (cek kuota/koneksi).", ok ? "success" : "error");
+        showToast(ok ? "Jadwal ujian berhasil dihapus permanen di server." : "Gagal menghapus jadwal ujian di server Supabase (cek koneksi).", ok ? "success" : "error");
       }
     );
   };
@@ -1776,8 +1749,8 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     triggerConfirm(
       "Submit Paksa Ujian Siswa",
       `Apakah Anda yakin ingin melakukan Submit Paksa untuk "${targetObj.siswaNama}"? Ujian siswa akan langsung berakhir (${targetObj.jawabanTerisi || 0}/${targetObj.totalSoal || 0} terjawab) dan nilainya otomatis terekap.`,
-      () => {
-        executeForceSubmitSession(targetObj);
+      async () => {
+        await executeForceSubmitSession(targetObj);
       },
       true
     );
@@ -1809,8 +1782,11 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     }
 
     const rows = filteredHasil.map((h: any, index: number) => {
-      const matchSiswa = dbState.siswa?.find(
-        (s) => s.id === h.siswaId || s.nama.toLowerCase() === (h.siswaNama || "").toLowerCase()
+      const matchSiswa = dbState.siswa?.find((s) =>
+        isSameStudentIdentity(
+          { nisn: s.nisn || s.id, nama: s.nama, kelas: s.kelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        )
       );
       const kelulusan = h.nilai >= 75 ? "LULUS" : "REMIDI";
       return {
@@ -2065,11 +2041,31 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
   // Mobile responsive nav drawer state
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  // Live monitor filter states
-  const [monitorSelectedJadwalId, setMonitorSelectedJadwalId] = useState<string>("all");
+  // Live monitor filter states ("active" auto-scopes to running/today session)
+  const [monitorSelectedJadwalId, setMonitorSelectedJadwalId] = useState<string>("active");
   const [monitorSelectedStatus, setMonitorSelectedStatus] = useState<"all" | "mengerjakan" | "selesai" | "infraction">("all");
+  const [monitorSelectedRuang, setMonitorSelectedRuang] = useState<string>("all");
   const [monitorSelectedKelas, setMonitorSelectedKelas] = useState<string>("all");
   const [monitorSearchQuery, setMonitorSearchQuery] = useState<string>("");
+
+  const getSchoolClock = () => {
+    const tzMap: Record<string, string> = {
+      WIB: "Asia/Jakarta",
+      WITA: "Asia/Makassar",
+      WIT: "Asia/Jayapura",
+    };
+    const tz = tzMap[dbState.konfig.zonaWaktu || "WIB"] || "Asia/Jakarta";
+    const now = new Date();
+    const todayStr = now.toLocaleDateString("en-CA", { timeZone: tz });
+    const hmStr = now.toLocaleTimeString("en-GB", {
+      timeZone: tz,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const [hh, mm] = hmStr.split(":").map((v) => parseInt(v, 10) || 0);
+    return { todayStr, nowMinutes: hh * 60 + mm };
+  };
 
   const menuItems = [
     { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -2087,40 +2083,83 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     { id: "lisensi", label: "Info Lisensi", icon: ShieldCheck },
   ];
 
-  // Compile unified live monitoring data: combines active sessions + completed results so finished students never disappear!
+  // Compile unified live monitoring data with strict NISN matching + exact Ruang CBT mapping
   const unifiedMonitorList = React.useMemo(() => {
     const sessionMap = new Map<string, any>();
 
+    const resolveStudentRoom = (nisn?: string, nama?: string, kelas?: string, fallbackRuangId?: string) => {
+      const matched = dbState.siswa.find((s) =>
+        isSameStudentIdentity(
+          { nisn: s.nisn || s.id, nama: s.nama, kelas: s.kelas },
+          { nisn, nama, kelas }
+        )
+      );
+      const ruangId = matched?.kelasId || fallbackRuangId || "";
+      const ruangNama = dbState.kelas.find((k) => k.id === ruangId)?.nama || "Belum Diplot";
+      return { ruangId, ruangNama };
+    };
+
     // 1. Process active and recorded sessions
     dbState.sessions.forEach((ses) => {
-      const matchHasil = dbState.hasil.find(
-        (h) =>
-          (h.siswaNisn === ses.id || (h.siswaNama || "").toLowerCase() === (ses.siswaNama || "").toLowerCase()) &&
-          (!h.mapelNama || !ses.mapelNama || h.mapelNama.toLowerCase() === ses.mapelNama.toLowerCase())
-      );
+      const matchHasil = dbState.hasil.find((h) => {
+        const sameStu = isSameStudentIdentity(
+          { nisn: ses.id, nama: ses.siswaNama, kelas: ses.siswaKelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        );
+        if (!sameStu) return false;
+        if (h.jadwalId && ses.jadwalId && h.jadwalId !== ses.jadwalId) return false;
+        const sameMapel =
+          (h.mapelId && ses.mapelId && h.mapelId === ses.mapelId) ||
+          !h.mapelNama ||
+          !ses.mapelNama ||
+          h.mapelNama.toLowerCase() === ses.mapelNama.toLowerCase();
+        return sameMapel;
+      });
+      const { ruangId, ruangNama } = resolveStudentRoom(ses.id, ses.siswaNama, ses.siswaKelas, ses.siswaKelasId);
       sessionMap.set(ses.id, {
         ...ses,
+        ruangId,
+        ruangNama,
         hasilDocId: matchHasil?.id,
         nilai: matchHasil ? matchHasil.nilai : undefined,
         benar: matchHasil ? matchHasil.benar : undefined,
         salah: matchHasil ? matchHasil.salah : undefined,
-        waktuSelesai: matchHasil ? matchHasil.tanggalSelesai : (ses.status === "Selesai" ? (ses.lastUpdated ? new Date(ses.lastUpdated).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "Selesai") : undefined),
+        waktuSelesai: matchHasil
+          ? matchHasil.tanggalSelesai
+          : ses.status === "Selesai"
+          ? ses.lastUpdated
+            ? new Date(ses.lastUpdated).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+            : "Selesai"
+          : undefined,
       });
     });
 
-    // 2. Also inject students who completed (in dbState.hasil) but might not have an in-memory session
+    // 2. Inject students who completed (in dbState.hasil) even if session record was purged
     dbState.hasil.forEach((h) => {
-      const isAlreadyInMap = Array.from(sessionMap.values()).some(
-        (s) =>
-          (s.id === h.siswaNisn || (s.siswaNama || "").toLowerCase() === (h.siswaNama || "").toLowerCase()) &&
-          (!h.mapelNama || !s.mapelNama || s.mapelNama.toLowerCase() === h.mapelNama.toLowerCase())
-      );
+      const isAlreadyInMap = Array.from(sessionMap.values()).some((s) => {
+        const sameStu = isSameStudentIdentity(
+          { nisn: s.id, nama: s.siswaNama, kelas: s.siswaKelas },
+          { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas }
+        );
+        if (!sameStu) return false;
+        if (h.jadwalId && s.jadwalId && h.jadwalId !== s.jadwalId) return false;
+        const sameMapel =
+          (h.mapelId && s.mapelId && h.mapelId === s.mapelId) ||
+          !h.mapelNama ||
+          !s.mapelNama ||
+          h.mapelNama.toLowerCase() === s.mapelNama.toLowerCase();
+        return sameMapel;
+      });
       if (!isAlreadyInMap) {
+        const { ruangId, ruangNama } = resolveStudentRoom(h.siswaNisn, h.siswaNama, h.siswaKelas);
         sessionMap.set(`h_${h.id}`, {
           id: h.siswaNisn || h.id,
           hasilDocId: h.id,
+          jadwalId: h.jadwalId,
           siswaNama: h.siswaNama,
           siswaKelas: h.siswaKelas,
+          ruangId,
+          ruangNama,
           mapelId: h.mapelId,
           mapelNama: h.mapelNama,
           status: "Selesai",
@@ -2141,7 +2180,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
     });
 
     return Array.from(sessionMap.values());
-  }, [dbState.sessions, dbState.hasil]);
+  }, [dbState.sessions, dbState.hasil, dbState.siswa, dbState.kelas]);
 
   return (
     <div className="flex flex-col lg:flex-row bg-white text-slate-800 min-h-[580px] h-full rounded-2xl overflow-hidden border border-slate-200 shadow-md text-left relative">
@@ -2288,42 +2327,38 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {(isFirebaseConfigured || getBackendProvider() === "supabase" || getBackendProvider() === "firestore") && (
-              <div
-                className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
-                  syncStatus.lastError
-                    ? "bg-rose-50 text-rose-700 border-rose-200"
-                    : syncStatus.pendingCount > 0
-                    ? "bg-amber-50 text-amber-700 border-amber-200"
-                    : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                }`}
+            <div
+              className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
+                syncStatus.lastError
+                  ? "bg-rose-50 text-rose-700 border-rose-200"
+                  : syncStatus.pendingCount > 0
+                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                  : "bg-emerald-50 text-emerald-700 border-emerald-200"
+              }`}
+            >
+              <Cloud size={14} className={syncStatus.pendingCount > 0 ? "animate-pulse" : ""} />
+              <span>
+                {syncStatus.lastError
+                  ? "Gagal Sync Supabase"
+                  : syncStatus.pendingCount > 0
+                  ? "Menyimpan ke Cloud..."
+                  : getBackendProvider() === "supabase"
+                  ? "Supabase Sync Aktif"
+                  : "Menghubungkan Supabase..."}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  forceSyncNow();
+                  showToast("Menarik data terbaru dari server Supabase...");
+                }}
+                title="Tarik data terbaru dari server Supabase sekarang"
+                className="ml-0.5 px-2 py-0.5 rounded-lg bg-white/80 hover:bg-white border border-current/20 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer transition"
               >
-                <Cloud size={14} className={syncStatus.pendingCount > 0 ? "animate-pulse" : ""} />
-                <span>
-                  {syncStatus.lastError
-                    ? "Gagal Sync Cloud"
-                    : syncStatus.pendingCount > 0
-                    ? "Menyimpan ke Cloud..."
-                    : getBackendProvider() === "supabase"
-                    ? "Supabase Sync Aktif"
-                    : getBackendProvider() === "firestore"
-                    ? "Firestore Sync Aktif"
-                    : "Menghubungkan Cloud..."}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    forceSyncNow();
-                    showToast("Menarik data terbaru dari server Cloud...");
-                  }}
-                  title="Tarik data terbaru dari server sekarang"
-                  className="ml-0.5 px-2 py-0.5 rounded-lg bg-white/80 hover:bg-white border border-current/20 text-[10px] font-extrabold flex items-center gap-1 cursor-pointer transition"
-                >
-                  <RotateCw size={11} />
-                  <span>Sync</span>
-                </button>
-              </div>
-            )}
+                <RotateCw size={11} />
+                <span>Sync</span>
+              </button>
+            </div>
 
             <div className="flex items-center gap-4 bg-slate-50 p-2 px-3 rounded-xl border border-slate-200 text-xs text-left shadow-sm">
               <div className="shrink-0 flex items-center justify-center w-8 h-8 rounded-full bg-amber-50 border border-amber-200 text-amber-500 animate-pulse">
@@ -2424,63 +2459,6 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
               transition={{ duration: 0.25 }}
               className="space-y-6 text-left"
             >
-              {/* Firebase Seeder Hero Alert when DB is empty */}
-              {isFirebaseConfigured && (dbState.kelas.length === 0 || seedSuccess) && (
-                <div className="p-6 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-3xl space-y-4 shadow-sm relative overflow-hidden">
-                  <div className="absolute top-0 right-0 p-8 text-blue-100 opacity-20 transform translate-x-4 -translate-y-4">
-                    <Shield size={180} />
-                  </div>
-                  <div className="relative z-10 space-y-2">
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-100 text-blue-800 font-extrabold text-[10px] tracking-wide uppercase animate-pulse">
-                      🚨 Cloud Sync Berjalan
-                    </span>
-                    <h3 className="text-base font-extrabold text-slate-800">
-                      Inisialisasi Database Cloud Firestore (Seeding Data)
-                    </h3>
-                    <p className="text-xs text-slate-500 max-w-2xl leading-relaxed font-semibold">
-                      Aplikasi ini telah berhasil dihubungkan ke Firebase Anda! Namun, database Cloud Firestore Anda saat ini masih kosong. Silakan jalankan inisialisasi di bawah untuk mengunggah otomatis master data sekolah, guru, pengawas, mata pelajaran, jadwal, dan daftar siswa contoh langsung ke server Firebase Anda.
-                    </p>
-                  </div>
-
-                  {seedError && (
-                    <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-semibold leading-relaxed">
-                      ❌ Gagal inisialisasi data: {seedError}
-                      <br />
-                      <span className="text-[10px] text-rose-500 mt-1 block">Pastikan Aturan Keamanan (Firestore Security Rules) Anda di Firebase console sudah dideploy dengan benar dan Provider Anonymous Authentication di tab Auth sudah Aktif.</span>
-                    </div>
-                  )}
-
-                  {seedSuccess && (
-                    <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-bold flex items-center gap-2">
-                      <Check size={16} className="text-emerald-600 font-black shrink-0" />
-                      <span>Inisialisasi Sukses! Seluruh data simulasi awal telah berhasil diunggah dan terhubung secara real-time ke akun Cloud Firestore Anda. Portal sinkron secara langsung.</span>
-                    </div>
-                  )}
-
-                  {!seedSuccess && (
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        onClick={handleConfigureFirebaseSeeding}
-                        disabled={isSeeding}
-                        className="p-3 px-6 bg-[#0666AE] hover:bg-[#0666AE]/90 text-white font-black text-xs uppercase tracking-wider rounded-xl transition cursor-pointer flex items-center gap-2 disabled:opacity-60 shadow-sm hover:shadow"
-                      >
-                        {isSeeding ? (
-                          <>
-                            <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                            <span>Sedang Seeding Data...</span>
-                          </>
-                        ) : (
-                          <>
-                            <Upload size={14} />
-                            <span>Unggah & Sinkronisasikan Data Sekarang</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
               {/* LINK SHARING FOR STUDENTS CARD */}
               <div className="p-6 bg-emerald-50 border border-emerald-200 rounded-3xl space-y-3.5 shadow-sm text-xs text-left relative overflow-hidden">
                 <div className="flex items-center gap-2.5">
@@ -2519,7 +2497,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 </div>
                 
                 <p className="text-[10px] text-emerald-850 leading-tight bg-emerald-100/40 p-2.5 rounded-xl font-bold border border-emerald-200/40">
-                  ⚡ <strong>Jaminan Akses:</strong> Tautan di atas terhubung langsung dengan service lokal & real-time Cloud Firestore. Siswa dapat login dengan akun masing-masing tanpa dialihkan lewat halaman pemberitahuan apa pun.
+                  ⚡ <strong>Jaminan Akses:</strong> Tautan di atas terhubung langsung dengan server PostgreSQL Supabase. Siswa dapat login dengan akun masing-masing secara stabil tanpa kendala kuota harian.
                 </p>
               </div>
 
@@ -2606,15 +2584,17 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                     </div>
                     <div className="p-3 bg-white rounded-xl border border-slate-100 flex justify-between items-center text-xs shadow-sm">
                       <div>
-                        <p className="font-extrabold text-slate-800">Firebase Real-time Sync Node</p>
+                        <p className="font-extrabold text-slate-800">Supabase Real-time Sync Node</p>
                         <p className="text-[10px] text-slate-400 font-semibold">
-                          {isFirebaseConfigured ? "Connected to Cloud Firestore instances" : "Simulation memory cluster nodes"}
+                          {getBackendProvider() === "supabase"
+                            ? `Terhubung murni ke Supabase PostgreSQL${getActiveSupabaseHost() ? ` (${getActiveSupabaseHost()})` : ""}`
+                            : "Menunggu respons server Supabase"}
                         </p>
                       </div>
                       <span className={`px-2.5 py-0.5 rounded-full font-bold text-[9px] tracking-wider uppercase ${
-                        isFirebaseConfigured ? "bg-indigo-50 text-indigo-600 border border-indigo-200" : "bg-sky-50 text-[#0666AE] border border-sky-200"
+                        getBackendProvider() === "supabase" ? "bg-emerald-50 text-emerald-700 border border-emerald-200" : "bg-amber-50 text-amber-700 border border-amber-200"
                       }`}>
-                        {isFirebaseConfigured ? "LIVE FIRESTORE" : "SIMULASI LOCAL"}
+                        {getBackendProvider() === "supabase" ? "LIVE SUPABASE" : "OFFLINE CACHE"}
                       </span>
                     </div>
                   </div>
@@ -4641,13 +4621,67 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
 
                 {/* List of schedules */}
                 <div className="xl:col-span-7 space-y-4">
-                  <h4 className="text-xs font-bold text-slate-700 uppercase pb-2 border-b border-slate-200">
-                    JADWAL CBT AKTIF DI SERVER ({dbState.jadwal.length} Jadwal Rilis)
-                  </h4>
+                  {(() => {
+                    const jQuery = jadwalSearchQuery.trim().toLowerCase();
+                    const filteredJadwals = dbState.jadwal.filter((jad) => {
+                      if (jadwalFilterDate && jad.tanggal !== jadwalFilterDate) return false;
+                      if (jQuery) {
+                        const matchSubject = dbState.mapel.find((m) => m.id === jad.mapelId);
+                        const mapelText = `${matchSubject?.nama || ""} ${matchSubject?.kode || ""}`.toLowerCase();
+                        const kelasText = (jad.kelasIds || []).join(" ").toLowerCase();
+                        if (!mapelText.includes(jQuery) && !kelasText.includes(jQuery) && !(jad.tanggal || "").includes(jQuery)) {
+                          return false;
+                        }
+                      }
+                      return true;
+                    });
+                    return (
+                      <>
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-slate-200">
+                          <h4 className="text-xs font-bold text-slate-700 uppercase">
+                            JADWAL CBT AKTIF DI SERVER ({filteredJadwals.length} / {dbState.jadwal.length} Jadwal)
+                          </h4>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="relative">
+                              <Search size={12} className="absolute left-2.5 top-2 text-slate-400" />
+                              <input
+                                type="text"
+                                value={jadwalSearchQuery}
+                                onChange={(e) => setJadwalSearchQuery(e.target.value)}
+                                placeholder="Cari mapel / kelas..."
+                                className="pl-7 pr-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] text-slate-800 focus:outline-none focus:border-[#0666AE] w-40"
+                              />
+                            </div>
+                            <input
+                              type="date"
+                              value={jadwalFilterDate}
+                              onChange={(e) => setJadwalFilterDate(e.target.value)}
+                              className="px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-[11px] font-mono text-slate-700 focus:outline-none focus:border-[#0666AE]"
+                              title="Filter berdasarkan tanggal ujian"
+                            />
+                            {(jadwalSearchQuery || jadwalFilterDate) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setJadwalSearchQuery("");
+                                  setJadwalFilterDate("");
+                                }}
+                                className="px-2 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-lg text-[10px] font-bold cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {dbState.jadwal.map((jad) => {
-                      const matchSubject = dbState.mapel.find((m) => m.id === jad.mapelId);
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          {filteredJadwals.length === 0 ? (
+                            <div className="col-span-full p-8 text-center bg-slate-50 border border-slate-200 rounded-2xl text-slate-400 italic text-xs">
+                              Tidak ada jadwal ujian yang sesuai dengan filter pencarian/tanggal.
+                            </div>
+                          ) : (
+                            filteredJadwals.map((jad) => {
+                              const matchSubject = dbState.mapel.find((m) => m.id === jad.mapelId);
                       return (
                         <div
                           key={jad.id}
@@ -4754,8 +4788,12 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                           })()}
                         </div>
                       );
-                    })}
+                    })
+                          )}
                   </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </motion.div>
@@ -5066,16 +5104,79 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                     </div>
                   </form>
 
-                  {/* List Plotting */}
-                  <div className="max-h-[350px] overflow-y-auto space-y-2 text-xs pr-1 flex-1">
-                    {dbState.jadwalNgawas.length === 0 ? (
-                      <p className="text-center italic text-slate-400 py-6">Belum ada plotting jadwal pengawas.</p>
-                    ) : (
-                      dbState.jadwalNgawas.map((jn) => {
-                        const mName = dbState.mapel.find((m) => m.id === jn.mapelId)?.nama || "Unknown Mapel";
-                        const mCode = dbState.mapel.find((m) => m.id === jn.mapelId)?.kode || "";
-                        const rName = dbState.kelas.find((k) => k.id === jn.ruangId)?.nama || "Unknown Ruang";
-                        const pName = dbState.pengawas.find((p) => p.id === jn.pengawasId)?.nama || "Unknown Proctor";
+                  {/* Filter & List Plotting */}
+                  {(() => {
+                    const qNgawas = ngawasSearchQuery.trim().toLowerCase();
+                    const filteredJadwalNgawas = dbState.jadwalNgawas.filter((jn) => {
+                      if (ngawasFilterDate && jn.tanggal !== ngawasFilterDate) return false;
+                      if (ngawasFilterRuang !== "all" && jn.ruangId !== ngawasFilterRuang) return false;
+                      if (qNgawas) {
+                        const mName = (dbState.mapel.find((m) => m.id === jn.mapelId)?.nama || "").toLowerCase();
+                        const rName = (dbState.kelas.find((k) => k.id === jn.ruangId)?.nama || "").toLowerCase();
+                        const pName = (dbState.pengawas.find((p) => p.id === jn.pengawasId)?.nama || "").toLowerCase();
+                        if (!mName.includes(qNgawas) && !rName.includes(qNgawas) && !pName.includes(qNgawas) && !(jn.sesi || "").toLowerCase().includes(qNgawas)) {
+                          return false;
+                        }
+                      }
+                      return true;
+                    });
+                    return (
+                      <>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
+                          <div className="relative">
+                            <Search size={12} className="absolute left-2.5 top-2.5 text-slate-400" />
+                            <input
+                              type="text"
+                              value={ngawasSearchQuery}
+                              onChange={(e) => setNgawasSearchQuery(e.target.value)}
+                              placeholder="Cari pengawas / mapel..."
+                              className="w-full pl-7 pr-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] focus:outline-none focus:border-[#0666AE]"
+                            />
+                          </div>
+                          <select
+                            value={ngawasFilterRuang}
+                            onChange={(e) => setNgawasFilterRuang(e.target.value)}
+                            className="w-full px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-bold text-slate-700 focus:outline-none focus:border-[#0666AE]"
+                          >
+                            <option value="all">Semua Ruang CBT</option>
+                            {dbState.kelas.map((k) => (
+                              <option key={k.id} value={k.id}>{k.nama}</option>
+                            ))}
+                          </select>
+                          <div className="flex gap-1">
+                            <input
+                              type="date"
+                              value={ngawasFilterDate}
+                              onChange={(e) => setNgawasFilterDate(e.target.value)}
+                              className="flex-1 px-2 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono text-slate-700 focus:outline-none focus:border-[#0666AE]"
+                            />
+                            {(ngawasSearchQuery || ngawasFilterRuang !== "all" || ngawasFilterDate) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNgawasSearchQuery("");
+                                  setNgawasFilterRuang("all");
+                                  setNgawasFilterDate("");
+                                }}
+                                className="px-2 py-1 bg-rose-50 text-rose-600 border border-rose-200 rounded-lg text-[10px] font-bold cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="max-h-[350px] overflow-y-auto space-y-2 text-xs pr-1 flex-1">
+                          {filteredJadwalNgawas.length === 0 ? (
+                            <p className="text-center italic text-slate-400 py-6">
+                              {dbState.jadwalNgawas.length === 0 ? "Belum ada plotting jadwal pengawas." : "Tidak ada jadwal pengawas yang sesuai filter."}
+                            </p>
+                          ) : (
+                            filteredJadwalNgawas.map((jn) => {
+                              const mName = dbState.mapel.find((m) => m.id === jn.mapelId)?.nama || "Unknown Mapel";
+                              const mCode = dbState.mapel.find((m) => m.id === jn.mapelId)?.kode || "";
+                              const rName = dbState.kelas.find((k) => k.id === jn.ruangId)?.nama || "Unknown Ruang";
+                              const pName = dbState.pengawas.find((p) => p.id === jn.pengawasId)?.nama || "Unknown Proctor";
 
                         return (
                           <div
@@ -5122,6 +5223,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       })
                     )}
                   </div>
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </motion.div>
@@ -5140,9 +5244,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
               <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 pb-1 border-b border-slate-200">
                 <div className="text-left">
                   <h3 className="text-xs font-black text-slate-550 uppercase tracking-widest text-[#0666AE]">
-                    PAPAN MULTI-TOKEN KEUANGAN UJIAN CBT
+                    PAPAN MULTI-TOKEN UJIAN CBT (SEMUA MATA PELAJARAN)
                   </h3>
-                  <p className="text-[10px] text-slate-400 font-semibold leading-tight">Serverless otomatisasi perputaran kode pengunci setiap 10 menit</p>
+                  <p className="text-[10px] text-slate-400 font-semibold leading-tight">Otomatisasi perputaran kode pengunci setiap 10 menit — tampilkan semua mapel atau filter hari ini</p>
                 </div>
                 <button
                   onClick={rotateAllTokens}
@@ -5153,64 +5257,139 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-2">
-                {dbState.tokens.length === 0 ? (
-                  <div className="p-10 col-span-full text-center bg-slate-50 border border-slate-200 rounded-2xl text-slate-400 font-medium italic">
-                    Belum ada jadwal cbt aktif hari ini untuk dipancarkan token autorisasinya.
-                  </div>
-                ) : (
-                  dbState.tokens.map((tok) => (
-                    <div
-                      key={tok.id}
-                      className="p-5 bg-slate-50/50 border border-slate-200 hover:border-[#0666AE]/30 rounded-2xl flex flex-col justify-between space-y-4 transition-all shadow-sm"
-                    >
-                      <div className="text-left space-y-1">
-                        <span className="px-2 py-0.5 rounded-lg bg-[#0666AE]/10 border border-[#0666AE]/15 text-[#0666AE] text-[9px] font-black uppercase font-mono">
-                          MAPEL ID: {tok.id}
-                        </span>
-                        <h4 className="font-extrabold text-slate-800 text-sm">{tok.mapelNama}</h4>
-                        {(() => {
-                          const matchJadwal = dbState.jadwal.find((j) => j.mapelId === tok.id);
-                          const kelasTarget = matchJadwal && matchJadwal.kelasIds.length > 0
-                            ? matchJadwal.kelasIds.join(", ")
-                            : "Ujian Umum";
-                          return (
-                            <p className="text-[10px] text-slate-500 font-semibold mt-1">
-                              Target Kelas: <span className="font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">{kelasTarget}</span>
-                            </p>
-                          );
-                        })()}
-                      </div>
+              {(() => {
+                const { todayStr } = getSchoolClock();
+                const uniqueTokens = Array.from(
+                  new Map(dbState.tokens.map((t) => [t.id, t])).values()
+                );
+                const todayMapelIds = new Set(
+                  dbState.jadwal.filter((j) => j.tanggal === todayStr).map((j) => j.mapelId)
+                );
+                const tQuery = tokenSearchQuery.trim().toLowerCase();
+                const filteredTokens = uniqueTokens.filter((tok) => {
+                  if (tokenFilterDate === "today" && !todayMapelIds.has(tok.id)) return false;
+                  if (tQuery) {
+                    const matchedJadwals = dbState.jadwal.filter((j) => j.mapelId === tok.id);
+                    const targetClasses = matchedJadwals.flatMap((j) => j.kelasIds || []).join(" ").toLowerCase();
+                    if (
+                      !(tok.mapelNama || "").toLowerCase().includes(tQuery) &&
+                      !(tok.token || "").toLowerCase().includes(tQuery) &&
+                      !targetClasses.includes(tQuery)
+                    ) {
+                      return false;
+                    }
+                  }
+                  return true;
+                });
 
-                      <div className="bg-white border border-slate-100 p-4 rounded-xl flex items-center justify-between shadow-inner">
-                        <div>
-                          <span className="text-[9px] text-slate-400 block uppercase font-mono font-bold tracking-wider">KODE AKSES TOKEN</span>
-                          <span className="text-3xl font-black font-mono text-amber-500 tracking-wider">
-                            {tok.token}
-                          </span>
-                        </div>
+                return (
+                  <>
+                    <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center justify-between bg-slate-50 p-3 rounded-2xl border border-slate-200">
+                      <div className="relative flex-1 max-w-md">
+                        <Search size={14} className="absolute left-3 top-2.5 text-slate-400" />
+                        <input
+                          type="text"
+                          value={tokenSearchQuery}
+                          onChange={(e) => setTokenSearchQuery(e.target.value)}
+                          placeholder="Cari nama mapel, kelas target, atau token..."
+                          className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-medium text-slate-800 focus:outline-none focus:border-[#0666AE]"
+                        />
+                      </div>
+                      <div className="flex items-center gap-1.5">
                         <button
-                          onClick={() => handleManualTokenRotation(tok.id)}
-                          className="p-2.5 bg-slate-150 hover:bg-slate-200 text-slate-600 rounded-xl cursor-pointer transition-all shadow-sm hover:scale-102"
-                          title="Rotasikan Token Mapel Ini"
+                          type="button"
+                          onClick={() => setTokenFilterDate("all")}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition ${
+                            tokenFilterDate === "all"
+                              ? "bg-[#0666AE] text-white shadow-xs"
+                              : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                          }`}
                         >
-                          <RotateCw size={14} className="text-amber-500" />
+                          Semua Mapel ({uniqueTokens.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setTokenFilterDate("today")}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition ${
+                            tokenFilterDate === "today"
+                              ? "bg-amber-600 text-white shadow-xs"
+                              : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                          }`}
+                        >
+                          Jadwal Hari Ini ({todayStr})
                         </button>
                       </div>
-
-                      <div className="text-[10px] text-slate-400 font-bold flex justify-between items-center">
-                        <div className="flex items-center gap-1">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                          <span>Sinkron</span>
-                        </div>
-                        <div className="font-mono text-amber-600 font-black">
-                          Sisa: {formatTimeMinutes(secondsRemaining)}
-                        </div>
-                      </div>
                     </div>
-                  ))
-                )}
-              </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 pt-1">
+                      {filteredTokens.length === 0 ? (
+                        <div className="p-10 col-span-full text-center bg-slate-50 border border-slate-200 rounded-2xl text-slate-400 font-medium italic">
+                          {dbState.tokens.length === 0
+                            ? "Belum ada jadwal CBT dirilis untuk dipancarkan token otorisasinya."
+                            : "Tidak ada token yang cocok dengan filter pencarian atau tanggal ini."}
+                        </div>
+                      ) : (
+                        filteredTokens.map((tok, idx) => (
+                          <div
+                            key={`${tok.id}_${idx}`}
+                            className="p-5 bg-slate-50/50 border border-slate-200 hover:border-[#0666AE]/30 rounded-2xl flex flex-col justify-between space-y-4 transition-all shadow-sm"
+                          >
+                            <div className="text-left space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="px-2 py-0.5 rounded-lg bg-[#0666AE]/10 border border-[#0666AE]/15 text-[#0666AE] text-[9px] font-black uppercase font-mono">
+                                  MAPEL ID: {tok.id}
+                                </span>
+                                {todayMapelIds.has(tok.id) && (
+                                  <span className="px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-black uppercase">
+                                    Hari Ini
+                                  </span>
+                                )}
+                              </div>
+                              <h4 className="font-extrabold text-slate-800 text-sm">{tok.mapelNama}</h4>
+                              {(() => {
+                                const matchJadwals = dbState.jadwal.filter((j) => j.mapelId === tok.id);
+                                const allKelas = Array.from(new Set(matchJadwals.flatMap((j) => j.kelasIds || [])));
+                                const kelasTarget = allKelas.length > 0 ? allKelas.join(", ") : "Ujian Umum";
+                                return (
+                                  <p className="text-[10px] text-slate-500 font-semibold mt-1">
+                                    Target Kelas: <span className="font-black text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded">{kelasTarget}</span>
+                                  </p>
+                                );
+                              })()}
+                            </div>
+
+                            <div className="bg-white border border-slate-100 p-4 rounded-xl flex items-center justify-between shadow-inner">
+                              <div>
+                                <span className="text-[9px] text-slate-400 block uppercase font-mono font-bold tracking-wider">KODE AKSES TOKEN</span>
+                                <span className="text-3xl font-black font-mono text-amber-500 tracking-wider">
+                                  {tok.token}
+                                </span>
+                              </div>
+                              <button
+                                onClick={() => handleManualTokenRotation(tok.id)}
+                                className="p-2.5 bg-slate-150 hover:bg-slate-200 text-slate-600 rounded-xl cursor-pointer transition-all shadow-sm hover:scale-102"
+                                title="Rotasikan Token Mapel Ini"
+                              >
+                                <RotateCw size={14} className="text-amber-500" />
+                              </button>
+                            </div>
+
+                            <div className="text-[10px] text-slate-400 font-bold flex justify-between items-center">
+                              <div className="flex items-center gap-1">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                                <span>Sinkron</span>
+                              </div>
+                              <div className="font-mono text-amber-600 font-black">
+                                Sisa: {formatTimeMinutes(getTokenSecondsRemaining(tok))}
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </>
+                );
+              })()}
 
 
             </motion.div>
@@ -5218,31 +5397,69 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
 
           {/* MENU 7: PEMANTAUAN UJIAN (LIVE MONITOR) */}
           {activeMenu === "logmonitor" && (() => {
-            // Selected schedule metadata
-            const activeJadwalObj = monitorSelectedJadwalId !== "all" 
-              ? dbState.jadwal.find((j) => j.id === monitorSelectedJadwalId) 
-              : null;
+            const { todayStr, nowMinutes } = getSchoolClock();
+            const toMin = (hhmm?: string) => {
+              const [h, m] = (hhmm || "00:00").split(":").map((v) => parseInt(v, 10) || 0);
+              return h * 60 + m;
+            };
+            const todayJadwals = dbState.jadwal.filter((j) => j.tanggal === todayStr);
+            const runningNowJadwals = todayJadwals.filter(
+              (j) => nowMinutes >= toMin(j.jamMulai) && nowMinutes <= toMin(j.jamSelesai)
+            );
+            const activeScopeJadwals = runningNowJadwals.length > 0 ? runningNowJadwals : todayJadwals;
 
-            // 1. Filter by Jadwal / Sesi / Mapel
-            const filteredByJadwal = unifiedMonitorList.filter((item) => {
-              if (!activeJadwalObj) return true;
-              const matchMapel = dbState.mapel.find((m) => m.id === activeJadwalObj.mapelId);
+            const matchesSingleJadwal = (item: any, j: JadwalUjian) => {
+              if (item.jadwalId) return item.jadwalId === j.id;
+              const matchMapel = dbState.mapel.find((m) => m.id === j.mapelId);
               const targetMapelNama = matchMapel ? matchMapel.nama.toLowerCase() : "";
-
-              const mapelMatch = !item.mapelNama || (targetMapelNama && item.mapelNama.toLowerCase().includes(targetMapelNama));
+              const mapelMatch =
+                (item.mapelId && item.mapelId === j.mapelId) ||
+                Boolean(targetMapelNama && (item.mapelNama || "").toLowerCase().includes(targetMapelNama));
               let kelasMatch = true;
-              if (activeJadwalObj.kelasIds && activeJadwalObj.kelasIds.length > 0) {
-                kelasMatch = activeJadwalObj.kelasIds.some(
-                  (k) => (item.siswaKelas || "").toLowerCase().includes(k.toLowerCase())
+              if (j.kelasIds && j.kelasIds.length > 0) {
+                kelasMatch = j.kelasIds.some((k) =>
+                  (item.siswaKelas || "").toLowerCase().includes(k.toLowerCase())
                 );
               }
-              return mapelMatch || kelasMatch;
+              return mapelMatch && kelasMatch;
+            };
+
+            const activeJadwalObj =
+              monitorSelectedJadwalId !== "all" &&
+              monitorSelectedJadwalId !== "active" &&
+              monitorSelectedJadwalId !== "today"
+                ? dbState.jadwal.find((j) => j.id === monitorSelectedJadwalId) || null
+                : null;
+
+            // 1. Filter by Jadwal / Sesi (defaults to active/today session so old sessions auto-reset)
+            const filteredByJadwal = unifiedMonitorList.filter((item) => {
+              if (monitorSelectedJadwalId === "all") return true;
+              if (monitorSelectedJadwalId === "today") {
+                if (todayJadwals.length === 0) return item.status === "Mengerjakan";
+                return todayJadwals.some((j) => matchesSingleJadwal(item, j));
+              }
+              if (monitorSelectedJadwalId === "active") {
+                if (activeScopeJadwals.length === 0) return item.status === "Mengerjakan";
+                return activeScopeJadwals.some((j) => matchesSingleJadwal(item, j));
+              }
+              if (!activeJadwalObj) return true;
+              return matchesSingleJadwal(item, activeJadwalObj);
             });
 
-            // 2. Filter by Kelas
+            // 2. Filter by Ruang CBT & Kelas Akademik separately
             const filteredByKelas = filteredByJadwal.filter((item) => {
-              if (monitorSelectedKelas === "all") return true;
-              return (item.siswaKelas || "").toLowerCase() === monitorSelectedKelas.toLowerCase();
+              if (monitorSelectedRuang !== "all") {
+                const matchRoomName = dbState.kelas.find((k) => k.id === monitorSelectedRuang)?.nama || "";
+                if (item.ruangId) {
+                  if (item.ruangId !== monitorSelectedRuang) return false;
+                } else if (!matchRoomName || (item.siswaKelas || "").toLowerCase() !== matchRoomName.toLowerCase()) {
+                  return false;
+                }
+              }
+              if (monitorSelectedKelas !== "all") {
+                if ((item.siswaKelas || "").toLowerCase() !== monitorSelectedKelas.toLowerCase()) return false;
+              }
+              return true;
             });
 
             // Calculate counts for status badges
@@ -5264,7 +5481,8 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 const matchName = (item.siswaNama || "").toLowerCase().includes(q);
                 const matchId = (item.id || "").toLowerCase().includes(q);
                 const matchKelas = (item.siswaKelas || "").toLowerCase().includes(q);
-                if (!matchName && !matchId && !matchKelas) return false;
+                const matchRuang = (item.ruangNama || "").toLowerCase().includes(q);
+                if (!matchName && !matchId && !matchKelas && !matchRuang) return false;
               }
               return true;
             });
@@ -5286,7 +5504,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       <span>REAL-TIME EXAM MONITORING (SITUASI KEAMANAN DIGITAL)</span>
                     </h3>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Memantau aktivitas ujian siswa aktif dan riwayat siswa yang telah menyelesaikan pengerjaan.
+                      Otomatis fokus ke sesi ujian aktif hari ini ({todayStr}) &amp; memisahkan Ruang CBT dengan Kelas Akademik.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -5299,9 +5517,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                   </div>
                 </div>
 
-                {/* Filter Controls: Sesi/Jadwal, Ruang/Kelas, & Search */}
+                {/* Filter Controls: Sesi/Jadwal, Ruang CBT, Kelas, & Search */}
                 <div className="bg-slate-50/80 p-3.5 sm:p-4 rounded-2xl border border-slate-200 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     {/* Sesi & Jadwal Selector */}
                     <div>
                       <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
@@ -5312,7 +5530,9 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                         onChange={(e) => setMonitorSelectedJadwalId(e.target.value)}
                         className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-[#0666AE] cursor-pointer"
                       >
-                        <option value="all">Semua Sesi & Mata Pelajaran</option>
+                        <option value="active">Otomatis: Sesi Ujian Berlangsung ({activeScopeJadwals.length} Jadwal)</option>
+                        <option value="today">Semua Ujian Hari Ini ({todayStr})</option>
+                        <option value="all">Semua Riwayat Sesi &amp; Mapel</option>
                         {dbState.jadwal.map((j) => {
                           const matchMapel = dbState.mapel.find((m) => m.id === j.mapelId);
                           const mapelNama = matchMapel ? matchMapel.nama : "Ujian CBT";
@@ -5325,19 +5545,35 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       </select>
                     </div>
 
-                    {/* Kelas / Ruang Selector */}
+                    {/* Ruang CBT Selector */}
                     <div>
                       <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
-                        Filter Kelas / Ruang:
+                        Filter Ruang CBT:
+                      </label>
+                      <select
+                        value={monitorSelectedRuang}
+                        onChange={(e) => setMonitorSelectedRuang(e.target.value)}
+                        className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-[#0666AE] cursor-pointer"
+                      >
+                        <option value="all">Semua Ruang CBT</option>
+                        {dbState.kelas.map((k) => (
+                          <option key={k.id} value={k.id}>{k.nama}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Kelas Akademik Selector */}
+                    <div>
+                      <label className="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">
+                        Filter Kelas Akademik:
                       </label>
                       <select
                         value={monitorSelectedKelas}
                         onChange={(e) => setMonitorSelectedKelas(e.target.value)}
                         className="w-full p-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-800 focus:outline-none focus:border-[#0666AE] cursor-pointer"
                       >
-                        <option value="all">Semua Kelas / Ruang</option>
+                        <option value="all">Semua Kelas</option>
                         {Array.from(new Set([
-                          ...dbState.kelas.map((k) => k.nama),
                           ...dbState.kelasAkademik.map((ka) => ka.nama),
                           ...dbState.siswa.map((s) => s.kelas),
                         ])).filter(Boolean).map((kName) => (
@@ -5357,7 +5593,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                           type="text"
                           value={monitorSearchQuery}
                           onChange={(e) => setMonitorSearchQuery(e.target.value)}
-                          placeholder="Ketik Nama atau NISN..."
+                          placeholder="Ketik Nama, NISN, atau Ruang..."
                           className="w-full pl-8 pr-3 py-2 bg-white border border-slate-200 rounded-xl text-xs text-slate-800 focus:outline-none focus:border-[#0666AE] font-medium"
                         />
                       </div>
@@ -5444,11 +5680,12 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                           ? "Cobalah untuk mengubah opsi filter sesi jadwal atau reset filter ke Semua."
                           : "Aktivitas pengerjaan siswa akan otomatis muncul secara live di sini saat siswa memulai ujian."}
                       </p>
-                      {(monitorSelectedJadwalId !== "all" || monitorSelectedStatus !== "all" || monitorSelectedKelas !== "all" || monitorSearchQuery) && (
+                      {(monitorSelectedJadwalId !== "active" || monitorSelectedStatus !== "all" || monitorSelectedRuang !== "all" || monitorSelectedKelas !== "all" || monitorSearchQuery) && (
                         <button
                           onClick={() => {
-                            setMonitorSelectedJadwalId("all");
+                            setMonitorSelectedJadwalId("active");
                             setMonitorSelectedStatus("all");
+                            setMonitorSelectedRuang("all");
                             setMonitorSelectedKelas("all");
                             setMonitorSearchQuery("");
                           }}
@@ -5459,14 +5696,14 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       )}
                     </div>
                   ) : (
-                    displayList.map((ses: any) => {
+                    displayList.map((ses: any, sesIdx: number) => {
                       const isInfraction = (ses.pelanggaranCount || 0) > 0;
                       const isCompleted = ses.status === "Selesai";
                       const isBlocked = !isCompleted && (ses.status === "Diskualifikasi" || (ses.pelanggaranCount || 0) >= dbState.konfig.batasPelanggaran);
 
                       return (
                         <div
-                          key={ses.id}
+                          key={`${ses.id}_${ses.mapelId || ""}_${sesIdx}`}
                           className={`p-4 sm:p-5 rounded-2xl flex flex-col justify-between space-y-3.5 border transition-all ${
                             isBlocked
                               ? "bg-red-50/80 border-red-200 shadow-[0_4px_15px_rgba(239,68,68,0.06)]"
@@ -5478,10 +5715,17 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                           }`}
                         >
                           <div className="text-left space-y-1">
-                            <div className="flex justify-between items-center">
-                              <span className="font-extrabold text-slate-500 text-[10px] bg-slate-100/90 rounded-md px-2 py-0.5 border border-slate-200">
-                                {ses.siswaKelas || "Kelas Siswa"}
-                              </span>
+                            <div className="flex justify-between items-center gap-1.5 flex-wrap">
+                              <div className="flex items-center gap-1 flex-wrap">
+                                <span className="font-extrabold text-slate-600 text-[10px] bg-slate-100/90 rounded-md px-2 py-0.5 border border-slate-200">
+                                  {ses.siswaKelas || "Kelas Siswa"}
+                                </span>
+                                {ses.ruangNama && (
+                                  <span className="font-extrabold text-[#0666AE] text-[10px] bg-sky-50 rounded-md px-2 py-0.5 border border-sky-200">
+                                    {ses.ruangNama}
+                                  </span>
+                                )}
+                              </div>
                               <span
                                 className={`px-2.5 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-wider ${
                                   isBlocked
@@ -5863,13 +6107,24 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                                   </span>
                                 </td>
                                 <td className="p-3 text-center">
-                                  <button
-                                    onClick={() => handleDeleteSingleHasil(res.id)}
-                                    className="text-slate-400 hover:text-red-600 cursor-pointer p-1.5 rounded-lg hover:bg-red-50 transition-colors"
-                                    title="Hapus Nilai"
-                                  >
-                                    <Trash2 size={13} />
-                                  </button>
+                                  <div className="flex items-center justify-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => setDetailHasilTarget(res)}
+                                      className="px-2 py-1 bg-sky-50 hover:bg-sky-100 text-[#0666AE] border border-sky-200 rounded-lg text-[10px] font-extrabold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                      title="Lihat Detail Jawaban No 1..N"
+                                    >
+                                      <Eye size={12} />
+                                      <span>Detail</span>
+                                    </button>
+                                    <button
+                                      onClick={() => handleDeleteSingleHasil(res.id)}
+                                      className="text-slate-400 hover:text-red-600 cursor-pointer p-1.5 rounded-lg hover:bg-red-50 transition-colors"
+                                      title="Hapus Nilai"
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -6200,21 +6455,19 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                 </button>
               </form>
 
-              {/* DB Cloud Management, Provider Switcher, Data Safety & Egress Optimization */}
+              {/* DB Cloud Management (Pure Supabase), Data Safety & Egress Optimization */}
               <div className="bg-white p-6 rounded-2xl border border-slate-200 space-y-5 text-xs mt-6 shadow-sm">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 pb-3 border-b border-slate-200">
                   <div className="flex items-center gap-2">
                     <Database size={18} className="text-[#0666AE]" />
                     <div>
                       <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">
-                        Pusat Basis Data, Hemat Egress & Pencadangan
+                        Pusat Basis Data Supabase, Hemat Egress &amp; Pencadangan
                       </h4>
                       <p className="text-[10px] text-slate-500 font-medium">
                         {getBackendProvider() === "supabase"
-                          ? `Supabase PostgreSQL Aktif${getActiveSupabaseHost() ? ` (${getActiveSupabaseHost()})` : ""} — Delta Versioning + Cache Server`
-                          : getBackendProvider() === "firestore"
-                          ? "Google Cloud Firestore Aktif (Realtime On-Demand & 0 Idle Polling)"
-                          : "Menunggu Konfigurasi Database"}
+                          ? `Mode Murni Supabase PostgreSQL Aktif${getActiveSupabaseHost() ? ` (${getActiveSupabaseHost()})` : ""} — Delta Versioning + Cache Server`
+                          : "Menunggu Koneksi Server Supabase"}
                       </p>
                     </div>
                   </div>
@@ -6223,7 +6476,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       type="button"
                       onClick={() => {
                         forceSyncNow();
-                        showToast("Memaksa sinkronisasi ulang dari server...");
+                        showToast("Memaksa sinkronisasi ulang dari server Supabase...");
                       }}
                       className="px-2.5 py-1 rounded-full font-bold text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 flex items-center gap-1 cursor-pointer"
                     >
@@ -6232,14 +6485,14 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                     </button>
                     <span
                       className={`px-2.5 py-1 rounded-full font-black text-[10px] flex items-center gap-1.5 border ${
-                        getBackendProvider() === "supabase" || getBackendProvider() === "firestore"
+                        getBackendProvider() === "supabase"
                           ? "bg-emerald-100 text-emerald-800 border-emerald-250"
                           : "bg-amber-100 text-amber-800 border-amber-200"
                       }`}
                     >
                       <span
                         className={`w-2 h-2 rounded-full ${
-                          getBackendProvider() === "supabase" || getBackendProvider() === "firestore"
+                          getBackendProvider() === "supabase"
                             ? "bg-emerald-600 animate-ping"
                             : "bg-amber-600"
                         }`}
@@ -6247,23 +6500,21 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       <span>
                         {getBackendProvider() === "supabase"
                           ? "Supabase DB: ONLINE"
-                          : getBackendProvider() === "firestore"
-                          ? "Cloud Firestore: ONLINE"
-                          : "Menunggu Koneksi DB"}
+                          : "Menunggu Koneksi Supabase"}
                       </span>
                     </span>
                   </div>
                 </div>
 
-                {/* Switch Database Provider */}
+                {/* Pure Supabase Setup Info */}
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <h5 className="font-black text-slate-800 uppercase text-[11px]">
-                        Pilih Server Database Utama (Ubah Database)
+                        Koneksi Database Murni Supabase (Tanpa Kuota Harian Firestore)
                       </h5>
                       <p className="text-[10px] text-slate-500 font-medium">
-                        Mode default sekarang terkunci ke <strong>Hanya Supabase</strong> agar kuota harian Firestore tidak pernah terpakai otomatis. Data lokal tetap dilindungi saat menghubungkan project baru.
+                        Aplikasi berjalan 100% langsung di server Supabase PostgreSQL sehingga seluruh data siswa, soal, monitoring, dan nilai aman tanpa batas kuota tulis harian.
                       </p>
                     </div>
                     <button
@@ -6271,83 +6522,12 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       onClick={handleCopySupabaseSQL}
                       className="px-3 py-1.5 bg-white hover:bg-slate-100 text-[#0666AE] border border-[#0666AE]/30 rounded-lg font-bold text-[10px] shrink-0 cursor-pointer transition shadow-xs"
                     >
-                      Salin Skrip SQL Supabase Baru
+                      Salin Skrip SQL Supabase
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <button
-                      type="button"
-                      disabled={isSwitchingDb}
-                      onClick={() => handleSwitchDatabaseProvider("supabase")}
-                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                        dbPref === "supabase"
-                          ? "bg-indigo-50 border-indigo-500 ring-2 ring-indigo-200"
-                          : "bg-white border-slate-200 hover:border-[#0666AE]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Hanya Supabase (Default)</span>
-                        {dbPref === "supabase" && (
-                          <span className="px-2 py-0.5 bg-indigo-600 text-white rounded text-[9px] font-bold">
-                            DIPILIH
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Menggunakan Supabase langsung tanpa pernah pindah ke Firestore (kuota harian Firestore aman 100%).
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isSwitchingDb}
-                      onClick={() => handleSwitchDatabaseProvider("auto")}
-                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                        dbPref === "auto"
-                          ? "bg-blue-50 border-[#0666AE] ring-2 ring-blue-200"
-                          : "bg-white border-slate-200 hover:border-[#0666AE]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Otomatis (Fallback Firestore)</span>
-                        {dbPref === "auto" && (
-                          <span className="px-2 py-0.5 bg-[#0666AE] text-white rounded text-[9px] font-bold">
-                            DIPILIH
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Memakai Supabase jika aktif, dan otomatis pindah ke Firestore bila Supabase timeout.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={isSwitchingDb}
-                      onClick={() => handleSwitchDatabaseProvider("firestore")}
-                      className={`p-3 rounded-xl border text-left transition cursor-pointer ${
-                        dbPref === "firestore"
-                          ? "bg-emerald-50 border-emerald-500 ring-2 ring-emerald-200"
-                          : "bg-white border-slate-200 hover:border-[#0666AE]"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-black text-[11px] text-slate-800">Google Cloud Firestore</span>
-                        {dbPref === "firestore" && (
-                          <span className="px-2 py-0.5 bg-emerald-600 text-white rounded text-[9px] font-bold">
-                            DIPILIH
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-slate-500 mt-1 leading-snug">
-                        Mode manual khusus jika ingin memakai Google Cloud Firestore sepenuhnya.
-                      </p>
-                    </button>
-                  </div>
-
-                  <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-[10px] text-amber-900 leading-relaxed">
-                    <strong>Langkah Menggunakan Hanya Supabase:</strong> (1) Pastikan project Supabase tidak berstatus <em>Paused</em> (bila macet/timeout, buka Project Settings &rarr; General &rarr; klik <strong>Restart project</strong> di supabase.com) dan jalankan <em>Salin Skrip SQL Supabase Baru</em>; (2) Pastikan secret <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_URL</code> dan <code className="bg-amber-100 px-1 rounded font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> sama di AI Studio Secrets &amp; Vercel Environment Variables; (3) Biarkan pilihan di <strong>Hanya Supabase (Default)</strong> lalu klik <strong>Simpan &amp; Migrasi Semua Data</strong>.
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-[10px] text-emerald-900 leading-relaxed">
+                    <strong>Checklist Server Supabase Siap Ujian:</strong> (1) Pastikan project Supabase berstatus <em>Active</em> (jika macet/timeout, buka Project Settings &rarr; General &rarr; klik <strong>Restart project</strong> di supabase.com); (2) Pastikan tabel &amp; izin sudah dibuat dengan <em>Salin Skrip SQL Supabase</em>; (3) Pastikan variabel <code className="bg-emerald-100 px-1 rounded font-mono font-bold">SUPABASE_URL</code> dan <code className="bg-emerald-100 px-1 rounded font-mono font-bold">SUPABASE_SERVICE_ROLE_KEY</code> sama di AI Studio Secrets &amp; Vercel Environment Variables.
                   </div>
                 </div>
 
@@ -6448,31 +6628,6 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                   </div>
                 </div>
 
-                {/* Seeding with safety warning */}
-                <div className="pt-3 border-t border-slate-200">
-                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-                    <div>
-                      <span className="font-bold text-slate-700 text-[11px] block">Inisialisasi Data Bawaan (Factory Demo)</span>
-                      <span className="text-[10px] text-slate-400">Gunakan hanya untuk uji coba pertama kali bila database benar-benar kosong.</span>
-                    </div>
-                    {seedSuccess ? (
-                      <span className="text-emerald-700 font-bold text-xs">✓ Data demo berhasil dimuat!</span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleConfigureFirebaseSeeding}
-                        disabled={isSeeding}
-                        className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg text-[10px] transition cursor-pointer flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <RotateCw size={11} className={isSeeding ? "animate-spin" : ""} />
-                        <span>Reset ke Data Demo Bawaan</span>
-                      </button>
-                    )}
-                  </div>
-                  {seedError && (
-                    <p className="text-[10px] text-rose-600 mt-1 font-bold">Gagal reset: {seedError}</p>
-                  )}
-                </div>
               </div>
             </motion.div>
           )}
@@ -7636,16 +7791,23 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
               </form>
             ) : (
               <form onSubmit={handleAddSoal} className="p-6 space-y-4 max-h-[78vh] overflow-y-auto text-xs">
-                <div className="space-y-1">
-                  <div className="flex justify-between items-center">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap justify-between items-center gap-2">
                     <label className="text-[10px] text-slate-500 font-extrabold uppercase block">Teks / Pertanyaan Soal (Support Arab & Rumus $...$)</label>
+                    <SoalFormatToolbar
+                      targetRef={inputSoalTeksRef}
+                      value={inputSoalTeks}
+                      onChange={setInputSoalTeks}
+                      label="Format:"
+                    />
                   </div>
                   <textarea
+                    ref={inputSoalTeksRef}
                     rows={3}
                     value={inputSoalTeks}
                     onChange={(e) => setInputSoalTeks(e.target.value)}
                     dir="auto"
-                    placeholder="Ketik pertanyaan soal di sini... (Untuk rumus matematika gunakan $...$, misal $\frac{a}{b}$)"
+                    placeholder="Ketik pertanyaan soal di sini... (Blok teks lalu klik Tebal/Miring/Garis Bawah; untuk rumus gunakan $...$)"
                     className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-slate-800 font-medium focus:outline-none focus:border-[#0666AE] bidi-plaintext"
                     required
                   />
@@ -7731,6 +7893,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                             {optKey}
                           </span>
                           <input
+                            ref={inputOpsiRefs[optKey]}
                             type="text"
                             dir={isArabicDominant(inputSoalOpsi[optKey]) ? "rtl" : "ltr"}
                             value={inputSoalOpsi[optKey]}
@@ -7740,6 +7903,12 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                               hasArabicText(inputSoalOpsi[optKey]) ? "font-arabic text-sm" : ""
                             }`}
                             required={(optKey === "A" || optKey === "B") && !optImg}
+                          />
+                          <SoalFormatToolbar
+                            targetRef={inputOpsiRefs[optKey]}
+                            value={inputSoalOpsi[optKey]}
+                            onChange={(val) => setInputSoalOpsi((prev) => ({ ...prev, [optKey]: val }))}
+                            compact
                           />
                           <label className="px-2.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#0666AE] border border-sky-200 rounded-xl text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0">
                             <ImagePlus size={12} />
@@ -7912,15 +8081,24 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
             </div>
 
             <form onSubmit={handleUpdateSoal} className="p-6 space-y-4 max-h-[78vh] overflow-y-auto text-xs">
-              <div className="space-y-1">
-                <label className="text-[10px] text-slate-500 font-extrabold uppercase my-1 block">Pertanyaan / Teks Soal</label>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[10px] text-slate-500 font-extrabold uppercase my-1 block">Pertanyaan / Teks Soal</label>
+                  <SoalFormatToolbar
+                    targetRef={editSoalTeksRef}
+                    value={editSoalTeks}
+                    onChange={setEditSoalTeks}
+                    label="Format:"
+                  />
+                </div>
                 <textarea
+                  ref={editSoalTeksRef}
                   rows={4}
                   dir="auto"
                   value={editSoalTeks}
                   onChange={(e) => setEditSoalTeks(e.target.value)}
                   className="w-full p-2.5 bg-white border border-slate-200 rounded-xl text-slate-800 font-medium focus:outline-none focus:border-[#0666AE] bidi-plaintext"
-                  placeholder="Tuliskan pertanyaan ujian..."
+                  placeholder="Tuliskan pertanyaan ujian... (Blok teks lalu klik Tebal/Miring/Garis Bawah)"
                   required
                 />
                 {editSoalTeks.trim() && (
@@ -8044,6 +8222,7 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                       <div className="flex gap-2 items-center">
                         <span className="font-extrabold text-[#0666AE] w-4 font-mono text-[11px]">{o}</span>
                         <input
+                          ref={editOpsiRefs[o]}
                           type="text"
                           dir={isArabicDominant(editSoalOpsi[o]) ? "rtl" : "ltr"}
                           value={editSoalOpsi[o]}
@@ -8053,6 +8232,12 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
                             hasArabicText(editSoalOpsi[o]) ? "font-arabic text-sm" : ""
                           }`}
                           required={["A", "B"].includes(o) && !optImg}
+                        />
+                        <SoalFormatToolbar
+                          targetRef={editOpsiRefs[o]}
+                          value={editSoalOpsi[o]}
+                          onChange={(val) => setEditSoalOpsi((prev) => ({ ...prev, [o]: val }))}
+                          compact
                         />
                         <label className="px-2.5 py-2 bg-sky-50 hover:bg-sky-100 text-[#0666AE] border border-sky-200 rounded-xl text-[10px] font-bold flex items-center gap-1 cursor-pointer shrink-0">
                           <ImagePlus size={12} />
@@ -8157,6 +8342,13 @@ export default function AdminPortal({ onLogout, adminEmail }: AdminPortalProps) 
           </motion.div>
         </div>
       )}
+      {/* DETAIL JAWABAN SISWA MODAL */}
+      <DetailJawabanModal
+        hasil={detailHasilTarget}
+        allSoal={dbState.soal}
+        allSessions={dbState.sessions}
+        onClose={() => setDetailHasilTarget(null)}
+      />
     </div>
   );
 }

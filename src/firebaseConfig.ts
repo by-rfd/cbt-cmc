@@ -1,24 +1,3 @@
-import { initializeApp, getApps } from "firebase/app";
-import { getAuth } from "firebase/auth";
-import {
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  doc,
-  collection,
-  query,
-  where,
-  onSnapshot,
-  getDocFromServer,
-  getDocs,
-  getDocsFromServer,
-  setDoc,
-  deleteDoc,
-  writeBatch,
-  type Unsubscribe,
-} from "firebase/firestore";
-import firebaseConfig from "./firebase-applet-config.json";
 import type {
   Kelas,
   KelasAkademik,
@@ -53,65 +32,29 @@ export function cleanPayload<T>(obj: T): T {
   return obj;
 }
 
-export enum OperationType {
-  CREATE = "create",
-  UPDATE = "update",
-  DELETE = "delete",
-  LIST = "list",
-  GET = "get",
-  WRITE = "write",
-}
+export const isFirebaseConfigured = false;
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
-}
-
-export const isFirebaseConfigured =
-  Boolean(firebaseConfig.apiKey) &&
-  firebaseConfig.apiKey !== "YOUR_API_KEY_PLACEHOLDER" &&
-  !firebaseConfig.apiKey.startsWith("YOUR_");
-
-export let db: any = null;
-export let auth: any = null;
-
-export function handleFirestoreError(
-  error: unknown,
-  operationType: OperationType,
-  path: string | null
-) {
-  const currentUser = auth?.currentUser;
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: currentUser?.uid || null,
-      email: currentUser?.email || null,
-      emailVerified: currentUser?.emailVerified || null,
-      isAnonymous: currentUser?.isAnonymous || null,
-      tenantId: currentUser?.tenantId || null,
-      providerInfo:
-        currentUser?.providerData?.map((provider: any) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
-    operationType,
-    path,
-  };
-  console.error("Firestore Error: ", JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+/**
+ * Strict student identity matcher:
+ * - If BOTH records carry non-empty NISN, match ONLY when NISNs are equal (never collide same-name students!).
+ * - Fall back to nama (+ kelas when both exist) ONLY when at least one side has empty NISN.
+ */
+export function isSameStudentIdentity(
+  a: { nisn?: string | null; nama?: string | null; kelas?: string | null },
+  b: { nisn?: string | null; nama?: string | null; kelas?: string | null }
+): boolean {
+  const nisnA = (a.nisn || "").trim();
+  const nisnB = (b.nisn || "").trim();
+  if (nisnA && nisnB) {
+    return nisnA === nisnB;
+  }
+  const namaA = (a.nama || "").trim().toLowerCase();
+  const namaB = (b.nama || "").trim().toLowerCase();
+  if (!namaA || !namaB || namaA !== namaB) return false;
+  const kelasA = (a.kelas || "").trim().toLowerCase();
+  const kelasB = (b.kelas || "").trim().toLowerCase();
+  if (kelasA && kelasB) return kelasA === kelasB;
+  return true;
 }
 
 // ------------------------------------------------------------------------
@@ -320,8 +263,7 @@ const DEFAULT_KONFIGURASI: KonfigurasiSekolah = {
 function persistLocalStorageSafe(key: string, serialized: string) {
   try {
     localStorage.setItem(`exambro_${key}`, serialized);
-  } catch (e) {
-    // Browser localStorage ~5MB quota reached (e.g. many base64 images); memoryCache stays authoritative
+  } catch {
     console.warn(`LocalStorage cache penuh untuk '${key}', tetap memakai memori aktif.`);
   }
 }
@@ -364,27 +306,13 @@ const storage = {
 };
 
 // ------------------------------------------------------------------------
-// SYNC STATUS & BACKEND PROVIDER MANAGEMENT
+// PURE SUPABASE SYNC STATUS & EGRESS METRICS
 // ------------------------------------------------------------------------
-export type BackendProvider = "supabase" | "firestore" | "firestore-readonly" | "unconfigured";
-export type ProviderPreference = "auto" | "firestore" | "supabase";
-export type SyncMode = "portal-login" | "student-login" | "student" | "guru" | "staff";
-
-const PREFERRED_PROVIDER_STORAGE_KEY = "exambro_preferred_db_provider";
+export type BackendProvider = "supabase" | "unconfigured";
+export type ProviderPreference = "supabase";
+export type SyncMode = "portal-login" | "student-login" | "student" | "guru" | "pengawas" | "staff";
 
 export function getPreferredProvider(): ProviderPreference {
-  try {
-    const saved = localStorage.getItem(PREFERRED_PROVIDER_STORAGE_KEY);
-    if (saved === "firestore" || saved === "supabase" || saved === "auto") {
-      return saved;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  const envPref = ((import.meta as any)?.env?.VITE_DB_PROVIDER || "").toString().trim().toLowerCase();
-  if (envPref === "firestore" || envPref === "supabase" || envPref === "auto") {
-    return envPref;
-  }
   return "supabase";
 }
 
@@ -404,14 +332,6 @@ const egressStats = {
   writesDeduplicated: 0,
 };
 
-function recordEgressPayload(data: unknown) {
-  try {
-    egressStats.bytesReceived += JSON.stringify(data)?.length || 0;
-  } catch {
-    // ignore serialization error
-  }
-}
-
 export function getEgressStats() {
   return {
     ...egressStats,
@@ -422,19 +342,23 @@ export function getEgressStats() {
 
 let activeProvider: BackendProvider = "unconfigured";
 let activeSupabaseHost = "";
-let supabaseFallbackReason: string | null = null;
+let supabaseErrorReason: string | null = null;
 let syncMode: SyncMode = "portal-login";
 let activeStudentNisn = "";
+let serverClockOffsetMs = 0;
+
+function updateServerClockOffset(serverNow?: number) {
+  if (typeof serverNow === "number" && Number.isFinite(serverNow) && serverNow > 0) {
+    serverClockOffsetMs = serverNow - Date.now();
+  }
+}
+
+export function getServerNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
 
 export function getActiveSupabaseHost(): string {
   return activeSupabaseHost;
-}
-
-function getFirestoreQuotaMessage(): string {
-  if (supabaseFallbackReason) {
-    return `Koneksi Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} sedang timeout/tidak aktif, dan database cadangan Firestore harian juga sedang penuh. Periksa status Supabase Anda di supabase.com lalu klik Sinkronkan Ulang.`;
-  }
-  return "Kuota baca/tulis harian Firestore terlampaui.";
 }
 
 let currentSyncStatus: SyncStatus = {
@@ -451,6 +375,26 @@ const syncStatusSubscribers = new Set<SyncStatusSubscriber>();
 
 function notifySyncStatus() {
   syncStatusSubscribers.forEach((cb) => cb(currentSyncStatus));
+}
+
+function beginPendingWrite() {
+  currentSyncStatus = {
+    ...currentSyncStatus,
+    pendingCount: currentSyncStatus.pendingCount + 1,
+    lastError: null,
+  };
+  notifySyncStatus();
+}
+
+function endPendingWrite(opts: { error?: string | null; saved?: boolean } = {}) {
+  currentSyncStatus = {
+    ...currentSyncStatus,
+    pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
+    lastSavedAt: opts.saved ? Date.now() : currentSyncStatus.lastSavedAt,
+    lastError: opts.error !== undefined ? opts.error : currentSyncStatus.lastError,
+    quotaExceeded: false,
+  };
+  notifySyncStatus();
 }
 
 export function getBackendProvider(): BackendProvider {
@@ -582,13 +526,11 @@ function mergeScopedStudentItems(storageKey: string, remoteItems: any[], matchFn
     }
   }
 
-  // Keep unrelated items (e.g. if another student previously used the device) unless replaced or write-protected
   const keptOther = currentList.filter((item: any) => {
     if (!item || !item.id) return false;
     if (recentlyDeletedDocIds.has(item.id)) return false;
     if (remoteMap.has(item.id)) return false;
     if (matchFn(item)) {
-      // Belongs to current student: keep only if write-protected (in-flight local write)
       return isDocWriteProtected(storageKey, item.id);
     }
     return true;
@@ -602,7 +544,7 @@ function mergeScopedStudentItems(storageKey: string, remoteItems: any[], matchFn
   return false;
 }
 
-// Safe in-memory + localStorage session cache update (used for instant answer persistence before debounced cloud sync)
+// Safe in-memory + localStorage session cache update (used for instant answer persistence before cloud sync)
 export function updateLocalSessionCache(session: SesiSiswa) {
   if (!session || !session.id) return;
   const cleaned = cleanPayload(session);
@@ -611,39 +553,6 @@ export function updateLocalSessionCache(session: SesiSiswa) {
   const next = [...current.filter((s) => s.id !== cleaned.id), cleaned];
   storage.set("sessions", next, true);
 }
-
-// ------------------------------------------------------------------------
-// FIRESTORE REAL-TIME READ + WRITE ENGINE
-// ------------------------------------------------------------------------
-
-const FIRESTORE_PATHS: Record<string, string> = {
-  kelas: "kelas",
-  kelasAkademik: "kelasAkademik",
-  mapel: "mapel",
-  siswa: "siswa",
-  guru: "guru",
-  pengawas: "pengawas",
-  jadwalNgawas: "jadwalNgawas",
-  soal: "soal",
-  jadwal: "jadwalUjian",
-  tokens: "tokenUjian",
-  sessions: "sessions",
-  hasil: "hasilUjian",
-  konfig: "konfigurasi",
-};
-
-const ALL_COLLECTION_DEFS: Array<{ key: string; path: string }> = [
-  { key: "kelas", path: "kelas" },
-  { key: "kelasAkademik", path: "kelasAkademik" },
-  { key: "mapel", path: "mapel" },
-  { key: "siswa", path: "siswa" },
-  { key: "guru", path: "guru" },
-  { key: "pengawas", path: "pengawas" },
-  { key: "jadwalNgawas", path: "jadwalNgawas" },
-  { key: "soal", path: "soal" },
-  { key: "jadwal", path: "jadwalUjian" },
-  { key: "tokens", path: "tokenUjian" },
-];
 
 const ALL_SYNC_KEYS = [
   "kelas",
@@ -668,405 +577,14 @@ function getRequiredKeysForMode(mode: SyncMode): string[] {
     case "student-login":
       return ["kelas", "kelasAkademik", "mapel", "siswa", "jadwal", "tokens", "konfig"];
     case "student":
-      // Notice: 'soal' is fetched once on demand per mapelId, never streamed globally!
       return ["jadwal", "tokens", "sessions", "hasil"];
     case "guru":
       return ["kelas", "kelasAkademik", "mapel", "guru", "pengawas", "jadwalNgawas", "soal", "jadwal", "tokens", "hasil", "konfig"];
+    case "pengawas":
+      return ["kelas", "kelasAkademik", "mapel", "siswa", "pengawas", "jadwalNgawas", "jadwal", "tokens", "sessions", "hasil", "konfig"];
     case "staff":
     default:
       return [...ALL_SYNC_KEYS];
-  }
-}
-
-let firestoreStarted = false;
-let firestoreReadOnlyMode = false;
-const activeFirestoreUnsubs = new Map<string, Unsubscribe>();
-const firestoreLoadedKeys = new Set<string>();
-
-function detachAllFirestoreListeners() {
-  activeFirestoreUnsubs.forEach((unsub) => {
-    try {
-      unsub();
-    } catch {
-      // ignore unsubscribe error
-    }
-  });
-  activeFirestoreUnsubs.clear();
-}
-
-function isQuotaError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  const code = (err as any)?.code ? String((err as any).code).toLowerCase() : "";
-  return (
-    code.includes("resource-exhausted") ||
-    msg.includes("quota exceeded") ||
-    msg.includes("resource-exhausted") ||
-    msg.includes("resource exhausted")
-  );
-}
-
-function isPermissionError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  const code = (err as any)?.code ? String((err as any).code).toLowerCase() : "";
-  return (
-    code.includes("permission-denied") ||
-    msg.includes("missing or insufficient permissions") ||
-    msg.includes("permission_denied")
-  );
-}
-
-function ensureFirestoreInitialized(): boolean {
-  if (!isFirebaseConfigured) return false;
-  if (db) return true;
-  try {
-    const firebaseApp = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-    try {
-      db = initializeFirestore(
-        firebaseApp,
-        {
-          ignoreUndefinedProperties: true,
-          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-        },
-        firebaseConfig.firestoreDatabaseId
-      );
-    } catch {
-      try {
-        db = initializeFirestore(
-          firebaseApp,
-          { ignoreUndefinedProperties: true },
-          firebaseConfig.firestoreDatabaseId
-        );
-      } catch {
-        db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
-      }
-    }
-    auth = getAuth(firebaseApp);
-
-    // Startup Firestore connection validation
-    getDocFromServer(doc(db, "test", "connection")).catch((error) => {
-      if (error instanceof Error && error.message.includes("the client is offline")) {
-        console.error("Please check your Firebase configuration.");
-      }
-    });
-    return true;
-  } catch (err) {
-    console.warn("Gagal menginisialisasi Firebase SDK:", err);
-    return false;
-  }
-}
-
-function markFirestoreKeyLoaded(key: string) {
-  firestoreLoadedKeys.add(key);
-  const required = getRequiredKeysForMode(syncMode);
-  const allRequiredReady = required.every((k) => firestoreLoadedKeys.has(k));
-  if (!currentSyncStatus.cloudReady && allRequiredReady) {
-    currentSyncStatus = { ...currentSyncStatus, cloudReady: true };
-    notifySyncStatus();
-  }
-}
-
-function subscribeCollectionListener(key: string, path: string) {
-  if (!db || activeFirestoreUnsubs.has(key)) return;
-  const unsub = onSnapshot(
-    collection(db, path),
-    (snapshot) => {
-      if (activeProvider === "supabase") return;
-      const fromCache = Boolean(snapshot.metadata?.fromCache);
-      const items: any[] = [];
-      snapshot.forEach((docSnap) => {
-        if (!recentlyDeletedDocIds.has(docSnap.id)) {
-          items.push({ id: docSnap.id, ...docSnap.data() });
-        }
-      });
-      if (!fromCache) {
-        egressStats.syncRequests++;
-        recordEgressPayload(items);
-      }
-      // Never wipe local cache with empty offline cache while waiting for server snapshot
-      if (fromCache && items.length === 0 && storage.get<any[]>(key, []).length > 0) {
-        markFirestoreKeyLoaded(key);
-        return;
-      }
-      if (mergeIncomingCollection(key, items)) {
-        notifySync();
-      }
-      markFirestoreKeyLoaded(key);
-    },
-    (error) => {
-      markFirestoreKeyLoaded(key);
-      if (isQuotaError(error)) {
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          quotaExceeded: true,
-          lastError: getFirestoreQuotaMessage(),
-        };
-        notifySyncStatus();
-        return;
-      }
-      if (isPermissionError(error)) {
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          lastError: `Izin akses Firestore ditolak pada koleksi ${path}.`,
-        };
-        notifySyncStatus();
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    }
-  );
-  activeFirestoreUnsubs.set(key, unsub);
-}
-
-function subscribeKonfigListener() {
-  if (!db || activeFirestoreUnsubs.has("konfig")) return;
-  const unsub = onSnapshot(
-    doc(db, "konfigurasi", "sekolah"),
-    (snapshot) => {
-      if (activeProvider === "supabase") return;
-      if (!snapshot.metadata?.fromCache && snapshot.exists()) {
-        egressStats.syncRequests++;
-        recordEgressPayload(snapshot.data());
-      }
-      if (snapshot.exists() && !isDocWriteProtected("konfig", "sekolah")) {
-        const nextData = snapshot.data();
-        const prevData = storage.has("konfig") ? storage.get("konfig", DEFAULT_KONFIGURASI) : null;
-        if (stableStringify(prevData) !== stableStringify(nextData)) {
-          storage.set("konfig", nextData, true);
-        }
-      }
-      markFirestoreKeyLoaded("konfig");
-    },
-    (error) => {
-      markFirestoreKeyLoaded("konfig");
-      if (isQuotaError(error)) {
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          quotaExceeded: true,
-          lastError: getFirestoreQuotaMessage(),
-        };
-        notifySyncStatus();
-        return;
-      }
-      if (isPermissionError(error)) {
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          lastError: "Izin akses Firestore ditolak pada konfigurasi/sekolah.",
-        };
-        notifySyncStatus();
-        handleFirestoreError(error, OperationType.GET, "konfigurasi/sekolah");
-      }
-    }
-  );
-  activeFirestoreUnsubs.set("konfig", unsub);
-}
-
-function attachScopedFirestoreListeners() {
-  if (!db || activeProvider === "supabase") return;
-
-  const desiredKeys = new Set(getRequiredKeysForMode(syncMode));
-
-  // Always detach student-scoped listeners when rebinding (activeStudentNisn may change)
-  for (const scopedKey of ["sessions", "hasil"]) {
-    const existing = activeFirestoreUnsubs.get(scopedKey);
-    if (existing) {
-      existing();
-      activeFirestoreUnsubs.delete(scopedKey);
-    }
-  }
-
-  // Detach any collection listeners not needed by the current syncMode (drastically cuts egress!)
-  Array.from(activeFirestoreUnsubs.keys()).forEach((k) => {
-    if (!desiredKeys.has(k)) {
-      activeFirestoreUnsubs.get(k)?.();
-      activeFirestoreUnsubs.delete(k);
-    }
-  });
-
-  // Attach master/config listeners needed in current syncMode
-  for (const { key, path } of ALL_COLLECTION_DEFS) {
-    if (desiredKeys.has(key)) {
-      subscribeCollectionListener(key, path);
-    }
-  }
-  if (desiredKeys.has("konfig")) {
-    subscribeKonfigListener();
-  }
-
-  if (syncMode === "student" && activeStudentNisn) {
-    const targetNisn = activeStudentNisn;
-    const unsubSes = onSnapshot(
-      doc(db, "sessions", targetNisn),
-      (docSnap) => {
-        if (activeProvider === "supabase") return;
-        const fromCache = Boolean(docSnap.metadata?.fromCache);
-        const existing = storage.get<SesiSiswa[]>("sessions", []).filter((s) => s.id === targetNisn);
-        if (!fromCache && docSnap.exists()) {
-          egressStats.syncRequests++;
-          recordEgressPayload(docSnap.data());
-        }
-        if (fromCache && !docSnap.exists() && existing.length > 0) {
-          markFirestoreKeyLoaded("sessions");
-          return;
-        }
-        const remoteItems =
-          docSnap.exists() && !recentlyDeletedDocIds.has(docSnap.id)
-            ? [{ id: docSnap.id, ...docSnap.data() }]
-            : [];
-        if (mergeScopedStudentItems("sessions", remoteItems, (s) => s.id === targetNisn)) {
-          notifySync();
-        }
-        markFirestoreKeyLoaded("sessions");
-      },
-      (error) => {
-        markFirestoreKeyLoaded("sessions");
-        if (isQuotaError(error)) {
-          currentSyncStatus = {
-            ...currentSyncStatus,
-            quotaExceeded: true,
-            lastError: getFirestoreQuotaMessage(),
-          };
-          notifySyncStatus();
-          return;
-        }
-        if (isPermissionError(error)) {
-          currentSyncStatus = {
-            ...currentSyncStatus,
-            lastError: `Izin akses Firestore ditolak pada sessions/${targetNisn}.`,
-          };
-          notifySyncStatus();
-          handleFirestoreError(error, OperationType.GET, `sessions/${targetNisn}`);
-        }
-      }
-    );
-    activeFirestoreUnsubs.set("sessions", unsubSes);
-
-    const unsubHas = onSnapshot(
-      query(collection(db, "hasilUjian"), where("siswaNisn", "==", targetNisn)),
-      (snapshot) => {
-        if (activeProvider === "supabase") return;
-        const fromCache = Boolean(snapshot.metadata?.fromCache);
-        const items: any[] = [];
-        snapshot.forEach((docSnap) => {
-          if (!recentlyDeletedDocIds.has(docSnap.id)) {
-            items.push({ id: docSnap.id, ...docSnap.data() });
-          }
-        });
-        if (!fromCache) {
-          egressStats.syncRequests++;
-          recordEgressPayload(items);
-        }
-        const existingMine = storage.get<any[]>("hasil", []).filter((h) => h.siswaNisn === targetNisn);
-        if (fromCache && items.length === 0 && existingMine.length > 0) {
-          markFirestoreKeyLoaded("hasil");
-          return;
-        }
-        if (mergeScopedStudentItems("hasil", items, (h) => h.siswaNisn === targetNisn)) {
-          notifySync();
-        }
-        markFirestoreKeyLoaded("hasil");
-      },
-      (error) => {
-        markFirestoreKeyLoaded("hasil");
-        if (isQuotaError(error)) {
-          currentSyncStatus = {
-            ...currentSyncStatus,
-            quotaExceeded: true,
-            lastError: getFirestoreQuotaMessage(),
-          };
-          notifySyncStatus();
-          return;
-        }
-        if (isPermissionError(error)) {
-          currentSyncStatus = {
-            ...currentSyncStatus,
-            lastError: "Izin akses Firestore ditolak pada hasilUjian.",
-          };
-          notifySyncStatus();
-          handleFirestoreError(error, OperationType.GET, "hasilUjian");
-        }
-      }
-    );
-    activeFirestoreUnsubs.set("hasil", unsubHas);
-    return;
-  }
-
-  if (desiredKeys.has("sessions")) {
-    subscribeCollectionListener("sessions", "sessions");
-  }
-  if (desiredKeys.has("hasil")) {
-    subscribeCollectionListener("hasil", "hasilUjian");
-  }
-}
-
-function startFirestoreEngine(options?: { readOnly?: boolean; reasonMessage?: string | null }) {
-  if (getPreferredProvider() === "supabase" || activeProvider === "supabase") return;
-  const readOnly = Boolean(options?.readOnly);
-  firestoreReadOnlyMode = readOnly;
-  activeProvider = readOnly ? "firestore-readonly" : "firestore";
-  currentSyncStatus = {
-    ...currentSyncStatus,
-    provider: activeProvider,
-    lastError: options?.reasonMessage ?? null,
-    quotaExceeded: false,
-  };
-  notifySyncStatus();
-
-  if (firestoreStarted) {
-    attachScopedFirestoreListeners();
-    return;
-  }
-  firestoreStarted = true;
-
-  if (!ensureFirestoreInitialized()) {
-    currentSyncStatus = { ...currentSyncStatus, cloudReady: true };
-    notifySyncStatus();
-    return;
-  }
-
-  try {
-    attachScopedFirestoreListeners();
-  } catch (err) {
-    console.warn("Firestore sync init error:", err);
-    currentSyncStatus = { ...currentSyncStatus, cloudReady: true };
-    notifySyncStatus();
-  }
-}
-
-async function writeFirestoreBatchOps(
-  colPath: string,
-  upserts: any[],
-  deleteIds: string[]
-): Promise<void> {
-  if (!db) throw new Error("Firestore belum siap.");
-  type BatchOp = { kind: "set"; id: string; data: any } | { kind: "delete"; id: string };
-  const ops: BatchOp[] = [];
-  for (const id of deleteIds) {
-    if (id) ops.push({ kind: "delete", id: String(id) });
-  }
-  for (const item of upserts) {
-    if (item && item.id) ops.push({ kind: "set", id: String(item.id), data: cleanPayload(item) });
-  }
-  if (ops.length === 0) return;
-
-  const CHUNK_SIZE = 400; // Firestore writeBatch limit is 500
-  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
-    const slice = ops.slice(i, i + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    for (const op of slice) {
-      const ref = doc(db, colPath, op.id);
-      if (op.kind === "delete") {
-        batch.delete(ref);
-      } else {
-        batch.set(ref, op.data);
-      }
-    }
-    try {
-      await batch.commit();
-    } catch (err) {
-      if (isPermissionError(err)) {
-        handleFirestoreError(err, OperationType.WRITE, colPath);
-      }
-      throw err;
-    }
   }
 }
 
@@ -1095,7 +613,6 @@ function saveClientVersions() {
 function buildVersionQueryParam(keys: string[]): string {
   const parts: string[] = [];
   for (const k of keys) {
-    // Only advertise cached version if we actually have cached items in local/memory storage
     if (clientTableVersions[k] && storage.has(k)) {
       parts.push(`${k}=${clientTableVersions[k]}`);
     }
@@ -1103,15 +620,20 @@ function buildVersionQueryParam(keys: string[]): string {
   return parts.length > 0 ? `&v=${encodeURIComponent(parts.join(","))}` : "";
 }
 
-async function apiRequest<T = any>(url: string, options?: RequestInit): Promise<T> {
+async function apiRequest<T = any>(
+  url: string,
+  options?: RequestInit & { timeoutMs?: number }
+): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timeoutMs = options?.timeoutMs ?? 18000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const { timeoutMs: _ignored, ...fetchOpts } = options || {};
     const res = await fetch(url, {
-      ...options,
+      ...fetchOpts,
       headers: {
         "Content-Type": "application/json",
-        ...(options?.headers || {}),
+        ...(fetchOpts?.headers || {}),
       },
       signal: controller.signal,
     });
@@ -1144,9 +666,11 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
       const verParam = bypassServerCache ? "" : buildVersionQueryParam(["jadwal", "tokens", "hasil"]);
       const res = await apiRequest<{
         ok: boolean;
+        serverNow?: number;
         versions?: Record<string, string>;
         data: { jadwal?: any[]; tokens?: any[]; mySession: any | null; myHasil?: any[] };
       }>(`/api/db/bootstrap?scope=student&nisn=${encodeURIComponent(activeStudentNisn)}${verParam}${freshParam}`);
+      updateServerClockOffset(res.serverNow);
       let changed = false;
       if (Array.isArray(res.data?.jadwal)) {
         if (mergeIncomingCollection("jadwal", res.data.jadwal)) changed = true;
@@ -1159,7 +683,7 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
           mergeScopedStudentItems(
             "hasil",
             res.data.myHasil,
-            (h) => h.siswaNisn === activeStudentNisn
+            (h) => (h.siswaNisn || "").trim() === activeStudentNisn
           )
         ) {
           changed = true;
@@ -1196,6 +720,8 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
           ? "studentLogin"
           : syncMode === "guru"
           ? "guru"
+          : syncMode === "pengawas"
+          ? "pengawas"
           : "staff";
       const useSeparatePagedSoal = apiScope === "staff" || apiScope === "guru";
       const requiredKeys = getRequiredKeysForMode(syncMode);
@@ -1203,10 +729,12 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
       const omitSoalParam = useSeparatePagedSoal ? "&omitSoal=1" : "";
       const res = await apiRequest<{
         ok: boolean;
+        serverNow?: number;
         unchanged?: boolean;
         versions?: Record<string, string>;
         data: Record<string, any>;
       }>(`/api/db/bootstrap?scope=${apiScope}${verParam}${omitSoalParam}${freshParam}`);
+      updateServerClockOffset(res.serverNow);
       const data = res.data || {};
       let changed = false;
 
@@ -1235,8 +763,6 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
         "hasil",
       ];
 
-      // Safety guard: if connecting to a brand-new empty Supabase DB while this device still holds
-      // local cached school data, keep local cache intact so Admin can migrate/push it safely.
       const remoteHasAnyData =
         Boolean(data.konfig) ||
         Boolean(remoteSoalVersion && !remoteSoalVersion.startsWith("0_")) ||
@@ -1343,10 +869,6 @@ async function fetchSupabaseBootstrap(initial = false, bypassServerCache = false
   }
 }
 
-// ------------------------------------------------------------------------
-// UNIFIED READ/WRITE BACKEND OPERATIONS (SUPABASE OR FIRESTORE)
-// ------------------------------------------------------------------------
-
 export function setSyncMode(mode: SyncMode, studentNisn?: string) {
   const nextNisn = mode === "student" && studentNisn ? studentNisn.trim() : "";
   const changed = syncMode !== mode || activeStudentNisn !== nextNisn;
@@ -1354,25 +876,20 @@ export function setSyncMode(mode: SyncMode, studentNisn?: string) {
   activeStudentNisn = nextNisn;
   if (!changed) return;
 
-  if (activeProvider === "firestore" || activeProvider === "firestore-readonly") {
-    attachScopedFirestoreListeners();
-  } else if (activeProvider === "supabase") {
-    fetchSupabaseBootstrap(false, false);
+  if (activeProvider === "supabase") {
+    // Bypass server/poll gate when entering student exam mode so mySession & myHasil always load promptly
+    fetchSupabaseBootstrap(false, mode === "student");
   }
 }
 
 const loadedMapelSoalTimestamps = new Map<string, number>();
 
-/**
- * Loads questions ONLY for a single exam subject (mapelId) to eliminate multi-megabyte full-bank downloads across 350 student devices.
- */
 export async function loadSoalForMapel(mapelId: string, forceRefresh = false): Promise<Soal[]> {
   const cleanId = (mapelId || "").trim();
   if (!cleanId) return getDB.soal();
 
   const existingForMapel = getDB.soal().filter((s) => s.mapelId === cleanId);
   const lastLoaded = loadedMapelSoalTimestamps.get(cleanId) || 0;
-  // Use cached subject questions if already loaded within 10 minutes
   if (!forceRefresh && existingForMapel.length > 0 && Date.now() - lastLoaded < 600_000) {
     return existingForMapel;
   }
@@ -1389,21 +906,6 @@ export async function loadSoalForMapel(mapelId: string, forceRefresh = false): P
         }
         return res.items;
       }
-    } else if ((activeProvider === "firestore" || activeProvider === "firestore-readonly") && db) {
-      const snap = await getDocs(query(collection(db, "soal"), where("mapelId", "==", cleanId)));
-      const items: Soal[] = [];
-      snap.forEach((d) => {
-        if (!recentlyDeletedDocIds.has(d.id)) {
-          items.push({ id: d.id, ...(d.data() as any) });
-        }
-      });
-      egressStats.syncRequests++;
-      recordEgressPayload(items);
-      loadedMapelSoalTimestamps.set(cleanId, Date.now());
-      if (mergeScopedStudentItems("soal", items, (s) => s.mapelId === cleanId)) {
-        notifySync();
-      }
-      return items;
     }
   } catch (err) {
     console.warn(`Gagal memuat soal khusus mapel ${cleanId}:`, err);
@@ -1411,8 +913,75 @@ export async function loadSoalForMapel(mapelId: string, forceRefresh = false): P
   return existingForMapel;
 }
 
+export async function fetchSingleSessionFromServer(studentKey: string): Promise<SesiSiswa | null> {
+  const cleanId = (studentKey || "").trim();
+  if (!cleanId) return null;
+  try {
+    const res = await apiRequest<{ ok: boolean; item?: SesiSiswa | null }>(
+      `/api/db/doc/sessions/${encodeURIComponent(cleanId)}`,
+      { timeoutMs: 10000 }
+    );
+    if (res?.item && res.item.id) {
+      if (mergeScopedStudentItems("sessions", [res.item], (s) => s.id === cleanId)) {
+        notifySync();
+      }
+      return res.item;
+    }
+  } catch {
+    // ignore network failure and fall back to local cache
+  }
+  return getDB.sessions().find((s) => s.id === cleanId) || null;
+}
+
+let inFlightTokenRotatePromise: Promise<TokenUjian[]> | null = null;
+
+export async function rotateTokensOnServer(opts?: {
+  force?: boolean;
+  mapelIds?: string[];
+}): Promise<TokenUjian[]> {
+  const isForced = Boolean(opts?.force);
+  if (!isForced && inFlightTokenRotatePromise) {
+    return inFlightTokenRotatePromise;
+  }
+
+  const run = (async (): Promise<TokenUjian[]> => {
+    try {
+      const res = await apiRequest<{ ok: boolean; serverNow?: number; items?: TokenUjian[] }>(
+        `/api/db/tokens/rotate`,
+        {
+          method: "POST",
+          timeoutMs: 15000,
+          body: JSON.stringify({
+            force: isForced,
+            mapelIds: Array.isArray(opts?.mapelIds) ? opts!.mapelIds : undefined,
+          }),
+        }
+      );
+      updateServerClockOffset(res.serverNow);
+      if (Array.isArray(res.items)) {
+        storage.set("tokens", res.items, true);
+        return res.items;
+      }
+    } catch (err: any) {
+      console.warn("Gagal koordinasi rotasi token server:", err?.message || err);
+    }
+    return getDB.tokens();
+  })();
+
+  if (!isForced) {
+    inFlightTokenRotatePromise = run;
+    run.finally(() => {
+      if (inFlightTokenRotatePromise === run) {
+        inFlightTokenRotatePromise = null;
+      }
+    });
+  }
+  return run;
+}
+
 export async function forceSyncNow(): Promise<boolean> {
-  if (supabaseFallbackReason && getPreferredProvider() !== "firestore") {
+  await flushPendingHasilQueue();
+  if (supabaseErrorReason || activeProvider !== "supabase") {
     await probeBackendProvider(0);
     if (activeProvider === "supabase") {
       return !currentSyncStatus.lastError;
@@ -1422,111 +991,16 @@ export async function forceSyncNow(): Promise<boolean> {
     await fetchSupabaseBootstrap(false, true);
     return !currentSyncStatus.lastError;
   }
-  if ((activeProvider === "firestore" || activeProvider === "firestore-readonly") && db) {
-    try {
-      let changed = false;
-      const desired = new Set(getRequiredKeysForMode(syncMode));
-
-      await Promise.all(
-        ALL_COLLECTION_DEFS.filter((c) => desired.has(c.key)).map(async ({ key, path }) => {
-          const snap = await getDocsFromServer(collection(db, path));
-          const items: any[] = [];
-          snap.forEach((d) => {
-            if (!recentlyDeletedDocIds.has(d.id)) items.push({ id: d.id, ...d.data() });
-          });
-          egressStats.syncRequests++;
-          recordEgressPayload(items);
-          if (mergeIncomingCollection(key, items)) changed = true;
-        })
-      );
-
-      if (syncMode === "student" && activeStudentNisn) {
-        const sesSnap = await getDocFromServer(doc(db, "sessions", activeStudentNisn));
-        const sesArr =
-          sesSnap.exists() && !recentlyDeletedDocIds.has(sesSnap.id)
-            ? [{ id: sesSnap.id, ...sesSnap.data() }]
-            : [];
-        recordEgressPayload(sesArr);
-        if (mergeScopedStudentItems("sessions", sesArr, (s) => s.id === activeStudentNisn)) changed = true;
-
-        const hasilSnap = await getDocsFromServer(
-          query(collection(db, "hasilUjian"), where("siswaNisn", "==", activeStudentNisn))
-        );
-        const hasilItems: any[] = [];
-        hasilSnap.forEach((d) => {
-          if (!recentlyDeletedDocIds.has(d.id)) hasilItems.push({ id: d.id, ...d.data() });
-        });
-        recordEgressPayload(hasilItems);
-        if (mergeScopedStudentItems("hasil", hasilItems, (h) => h.siswaNisn === activeStudentNisn)) {
-          changed = true;
-        }
-      } else {
-        if (desired.has("sessions")) {
-          const sesSnap = await getDocsFromServer(collection(db, "sessions"));
-          const sesItems: any[] = [];
-          sesSnap.forEach((d) => {
-            if (!recentlyDeletedDocIds.has(d.id)) sesItems.push({ id: d.id, ...d.data() });
-          });
-          recordEgressPayload(sesItems);
-          if (mergeIncomingCollection("sessions", sesItems)) changed = true;
-        }
-        if (desired.has("hasil")) {
-          const hasilSnap = await getDocsFromServer(collection(db, "hasilUjian"));
-          const hasilItems: any[] = [];
-          hasilSnap.forEach((d) => {
-            if (!recentlyDeletedDocIds.has(d.id)) hasilItems.push({ id: d.id, ...d.data() });
-          });
-          recordEgressPayload(hasilItems);
-          if (mergeIncomingCollection("hasil", hasilItems)) changed = true;
-        }
-      }
-
-      if (desired.has("konfig")) {
-        const kSnap = await getDocFromServer(doc(db, "konfigurasi", "sekolah"));
-        if (kSnap.exists() && !isDocWriteProtected("konfig", "sekolah")) {
-          const nextData = kSnap.data();
-          recordEgressPayload(nextData);
-          const prevData = storage.has("konfig") ? storage.get("konfig", DEFAULT_KONFIGURASI) : null;
-          if (stableStringify(prevData) !== stableStringify(nextData)) {
-            storage.set("konfig", nextData, false);
-            changed = true;
-          }
-        }
-      }
-
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        cloudReady: true,
-        lastSavedAt: Date.now(),
-        lastError: null,
-        quotaExceeded: false,
-      };
-      notifySyncStatus();
-      if (changed) notifySync();
-      return true;
-    } catch (err: any) {
-      const quota = isQuotaError(err);
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        quotaExceeded: quota,
-        lastError: quota
-          ? getFirestoreQuotaMessage()
-          : `Gagal menyinkronkan ulang Firestore: ${err?.message || err}`,
-      };
-      notifySyncStatus();
-      return false;
-    }
-  }
   return false;
 }
 
 async function syncArrayToBackend(storageKey: string, newItems: any[], prevItems?: any[]) {
-  if (activeProvider !== "supabase" && activeProvider !== "firestore") {
+  if (activeProvider !== "supabase") {
     currentSyncStatus = {
       ...currentSyncStatus,
       lastError:
         currentSyncStatus.lastError ||
-        "Database belum terhubung untuk menulis data. Periksa konfigurasi database.",
+        "Server Supabase belum terhubung untuk menulis data. Periksa koneksi database.",
       quotaExceeded: false,
     };
     notifySyncStatus();
@@ -1534,12 +1008,7 @@ async function syncArrayToBackend(storageKey: string, newItems: any[], prevItems
   }
 
   return enqueueCollectionWrite(storageKey, async () => {
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: currentSyncStatus.pendingCount + 1,
-      lastError: null,
-    };
-    notifySyncStatus();
+    beginPendingWrite();
 
     const cleanedItems = (newItems || [])
       .map((item) => cleanPayload(item))
@@ -1557,21 +1026,13 @@ async function syncArrayToBackend(storageKey: string, newItems: any[], prevItems
 
     oldDeletedIds.forEach((id: string) => markDocAsDeleted(id));
 
+    let writeError: string | null = null;
+    let didSave = false;
+
     try {
       if (cleanedItems.length === 0) {
-        if (activeProvider === "supabase") {
-          await apiRequest(`/api/db/collection/${storageKey}`, { method: "DELETE" });
-        } else {
-          await deleteAllFirestoreDocs(storageKey);
-        }
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-          lastSavedAt: Date.now(),
-          lastError: null,
-          quotaExceeded: false,
-        };
-        notifySyncStatus();
+        await apiRequest(`/api/db/collection/${storageKey}`, { method: "DELETE", timeoutMs: 25000 });
+        didSave = true;
         return;
       }
 
@@ -1584,151 +1045,154 @@ async function syncArrayToBackend(storageKey: string, newItems: any[], prevItems
       const itemsToWrite = oldItems.length === 0 && changedItems.length === 0 ? cleanedItems : changedItems;
 
       if (oldDeletedIds.length === 0 && itemsToWrite.length === 0) {
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-          lastSavedAt: Date.now(),
-          lastError: null,
-        };
-        notifySyncStatus();
+        didSave = true;
         return;
       }
 
       itemsToWrite.forEach((item: any) => markDocWriteInFlight(storageKey, item.id));
       try {
-        if (activeProvider === "supabase") {
-          await apiRequest(`/api/db/collection/${storageKey}`, {
-            method: "PUT",
-            body: JSON.stringify({
-              upserts: itemsToWrite,
-              deleteIds: oldDeletedIds,
-            }),
-          });
-        } else {
-          const colPath = FIRESTORE_PATHS[storageKey] || storageKey;
-          await writeFirestoreBatchOps(colPath, itemsToWrite, oldDeletedIds);
-        }
+        await apiRequest(`/api/db/collection/${storageKey}`, {
+          method: "PUT",
+          timeoutMs: 30000,
+          body: JSON.stringify({
+            upserts: itemsToWrite,
+            deleteIds: oldDeletedIds,
+          }),
+        });
+        didSave = true;
       } finally {
         itemsToWrite.forEach((item: any) => clearDocWriteInFlight(storageKey, item.id));
       }
-
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        lastSavedAt: Date.now(),
-        lastError: null,
-        quotaExceeded: false,
-      };
-      notifySyncStatus();
     } catch (err: any) {
-      const quota = isQuotaError(err);
-      const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
-      console.warn(`Gagal menyimpan '${storageKey}' ke ${providerLabel}:`, err?.message || err);
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        quotaExceeded: quota,
-        lastError: quota
-          ? `Kuota tulis harian ${providerLabel} habis (${storageKey}).`
-          : `Gagal menyimpan ke server ${providerLabel} (${storageKey}): ${err?.message || err}`,
-      };
-      notifySyncStatus();
+      console.warn(`Gagal menyimpan '${storageKey}' ke Supabase:`, err?.message || err);
+      writeError = `Gagal menyimpan ke server Supabase (${storageKey}): ${err?.message || err}`;
+    } finally {
+      endPendingWrite({ saved: didSave, error: writeError });
     }
   });
 }
 
-async function syncSingleDocToBackend(storageKey: string, docId: string, data: any): Promise<boolean> {
-  if (activeProvider !== "supabase" && activeProvider !== "firestore") {
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      lastError:
-        currentSyncStatus.lastError ||
-        "Database belum terhubung untuk menulis dokumen.",
-      quotaExceeded: false,
-    };
-    notifySyncStatus();
-    return false;
+async function syncSingleDocToBackend(
+  storageKey: string,
+  docId: string,
+  data: any,
+  opts?: { keepalive?: boolean }
+): Promise<boolean> {
+  if (activeProvider !== "supabase") {
+    // Allow fallback write attempt if browser has active page even before initial probe finished
+    activeProvider = "supabase";
   }
 
   return enqueueCollectionWrite(`${storageKey}::${docId}`, async () => {
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: currentSyncStatus.pendingCount + 1,
-      lastError: null,
-    };
-    notifySyncStatus();
+    beginPendingWrite();
     markDocWriteInFlight(storageKey, docId);
 
     const cleaned = cleanPayload(data);
+    let writeError: string | null = null;
+    let ok = false;
+
     try {
-      if (activeProvider === "supabase") {
-        await apiRequest(`/api/db/doc/${storageKey}/${encodeURIComponent(docId)}`, {
-          method: "PUT",
-          body: JSON.stringify({ item: cleaned }),
-        });
-      } else {
-        const colPath = FIRESTORE_PATHS[storageKey] || storageKey;
-        try {
-          await setDoc(doc(db, colPath, docId), cleaned);
-        } catch (err) {
-          if (isPermissionError(err)) {
-            handleFirestoreError(err, OperationType.WRITE, `${colPath}/${docId}`);
-          }
-          throw err;
-        }
-      }
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        lastSavedAt: Date.now(),
-        lastError: null,
-        quotaExceeded: false,
-      };
-      notifySyncStatus();
+      await apiRequest(`/api/db/doc/${storageKey}/${encodeURIComponent(docId)}`, {
+        method: "PUT",
+        keepalive: Boolean(opts?.keepalive),
+        timeoutMs: 18000,
+        body: JSON.stringify({ item: cleaned }),
+      });
+      ok = true;
       return true;
     } catch (err: any) {
-      const quota = isQuotaError(err);
-      const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
-      console.warn(`Gagal menyimpan dokumen ${storageKey}/${docId} ke ${providerLabel}:`, err?.message || err);
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        quotaExceeded: quota,
-        lastError: quota
-          ? `Kuota tulis harian ${providerLabel} habis (${storageKey}).`
-          : `Gagal menyimpan ke server ${providerLabel} (${storageKey}): ${err?.message || err}`,
-      };
-      notifySyncStatus();
+      console.warn(`Gagal menyimpan dokumen ${storageKey}/${docId} ke Supabase:`, err?.message || err);
+      writeError = `Gagal menyimpan ke server Supabase (${storageKey}): ${err?.message || err}`;
       return false;
     } finally {
       clearDocWriteInFlight(storageKey, docId);
+      endPendingWrite({ saved: ok, error: writeError });
     }
   });
 }
 
 const lastSyncedSessionHashes = new Map<string, string>();
 
-// Atomic student session upsert: updates cache + single doc sessions/{nisn} without colliding with other 349 students
-export async function syncSingleSession(session: SesiSiswa): Promise<void> {
-  if (!session || !session.id) return;
+// Atomic student session upsert: updates cache + single doc sessions/{nisn} without colliding with other students
+export async function syncSingleSession(
+  session: SesiSiswa,
+  opts?: { force?: boolean; keepalive?: boolean }
+): Promise<boolean> {
+  if (!session || !session.id) return false;
   const cleaned = cleanPayload(session);
   updateLocalSessionCache(cleaned);
-  // Deduplicate identical consecutive remote writes (saves Firestore & Supabase writes/egress)
-  const { lastUpdated: _ignoredTs, ...comparable } = cleaned as any;
-  const comparableHash = stableStringify(comparable);
-  if (lastSyncedSessionHashes.get(cleaned.id) === comparableHash) {
-    egressStats.writesDeduplicated++;
-    return;
+
+  if (!opts?.force) {
+    const { lastUpdated: _ignoredTs, remainingSeconds: _ignoredRem, ...comparable } = cleaned as any;
+    const comparableHash = stableStringify(comparable);
+    if (lastSyncedSessionHashes.get(cleaned.id) === comparableHash) {
+      egressStats.writesDeduplicated++;
+      return true;
+    }
+    const ok = await syncSingleDocToBackend("sessions", cleaned.id, cleaned, opts);
+    if (ok) {
+      lastSyncedSessionHashes.set(cleaned.id, comparableHash);
+    }
+    return ok;
   }
-  const ok = await syncSingleDocToBackend("sessions", cleaned.id, cleaned);
+
+  const ok = await syncSingleDocToBackend("sessions", cleaned.id, cleaned, opts);
   if (ok) {
-    lastSyncedSessionHashes.set(cleaned.id, comparableHash);
+    const { lastUpdated: _ignoredTs, remainingSeconds: _ignoredRem, ...comparable } = cleaned as any;
+    lastSyncedSessionHashes.set(cleaned.id, stableStringify(comparable));
+  }
+  return ok;
+}
+
+const PENDING_HASIL_KEY = "exambro_pending_hasil";
+
+function getPendingHasilQueue(): Array<{ record: HasilUjian; replaceIds: string[] }> {
+  try {
+    const raw = localStorage.getItem(PENDING_HASIL_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
 }
 
-// Atomic exam result upsert: safely replaces only this student+mapel result without risking other students' results
-async function upsertHasilRecord(record: HasilUjian, replaceIds: string[] = []): Promise<void> {
-  if (!record || !record.id) return;
+function savePendingHasilQueue(items: Array<{ record: HasilUjian; replaceIds: string[] }>) {
+  try {
+    if (items.length === 0) {
+      localStorage.removeItem(PENDING_HASIL_KEY);
+    } else {
+      localStorage.setItem(PENDING_HASIL_KEY, JSON.stringify(items));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function flushPendingHasilQueue(): Promise<void> {
+  const queue = getPendingHasilQueue();
+  if (queue.length === 0) return;
+
+  const remaining: Array<{ record: HasilUjian; replaceIds: string[] }> = [];
+  for (const item of queue) {
+    const ok = await syncSingleDocToBackend("hasil", item.record.id, cleanPayload(item.record), { keepalive: true });
+    if (ok) {
+      for (const oldId of item.replaceIds || []) {
+        await deleteSingleDocFromBackend("hasil", oldId, true);
+      }
+    } else {
+      remaining.push(item);
+    }
+  }
+  savePendingHasilQueue(remaining);
+}
+
+// Atomic exam result upsert: strictly matches student NISN (never clobbering same-name students!)
+async function upsertHasilRecord(
+  record: HasilUjian,
+  replaceIds: string[] = [],
+  opts?: { keepalive?: boolean }
+): Promise<boolean> {
+  if (!record || !record.id) return false;
   const cleaned = cleanPayload(record);
   const replaceSet = new Set(replaceIds.filter((id) => id && id !== cleaned.id));
 
@@ -1736,13 +1200,19 @@ async function upsertHasilRecord(record: HasilUjian, replaceIds: string[] = []):
   const filtered = current.filter((h) => {
     if (!h || !h.id) return false;
     if (h.id === cleaned.id || replaceSet.has(h.id)) return false;
-    const sameStudent =
-      (h.siswaNisn && cleaned.siswaNisn && h.siswaNisn === cleaned.siswaNisn) ||
-      ((h.siswaNama || "").trim().toLowerCase() === (cleaned.siswaNama || "").trim().toLowerCase());
+
+    const sameStudent = isSameStudentIdentity(
+      { nisn: h.siswaNisn, nama: h.siswaNama, kelas: h.siswaKelas },
+      { nisn: cleaned.siswaNisn, nama: cleaned.siswaNama, kelas: cleaned.siswaKelas }
+    );
+
+    const sameJadwal =
+      h.jadwalId && cleaned.jadwalId ? h.jadwalId === cleaned.jadwalId : true;
     const sameMapel =
       (h.mapelId && cleaned.mapelId && h.mapelId === cleaned.mapelId) ||
       ((h.mapelNama || "").trim().toLowerCase() === (cleaned.mapelNama || "").trim().toLowerCase());
-    if (sameStudent && sameMapel) {
+
+    if (sameStudent && sameMapel && sameJadwal) {
       replaceSet.add(h.id);
       return false;
     }
@@ -1752,41 +1222,21 @@ async function upsertHasilRecord(record: HasilUjian, replaceIds: string[] = []):
   replaceSet.forEach((id) => markDocAsDeleted(id));
   storage.set("hasil", [...filtered, cleaned], true);
 
-  await syncSingleDocToBackend("hasil", cleaned.id, cleaned);
+  let ok = await syncSingleDocToBackend("hasil", cleaned.id, cleaned, opts);
+  if (!ok) {
+    // One quick retry on transient network hiccup so finished exam scores are never lost
+    ok = await syncSingleDocToBackend("hasil", cleaned.id, cleaned, opts);
+  }
+  if (!ok) {
+    const queue = getPendingHasilQueue().filter((q) => q.record?.id !== cleaned.id);
+    queue.push({ record: cleaned, replaceIds: Array.from(replaceSet) });
+    savePendingHasilQueue(queue);
+    return false;
+  }
   for (const oldId of replaceSet) {
     await deleteSingleDocFromBackend("hasil", oldId, true);
   }
-}
-
-async function deleteAllFirestoreDocs(storageKey: string): Promise<void> {
-  if (!db) throw new Error("Firestore belum siap.");
-  const colPath = FIRESTORE_PATHS[storageKey] || storageKey;
-  let snap;
-  try {
-    snap = await getDocs(collection(db, colPath));
-  } catch (err) {
-    if (isPermissionError(err)) {
-      handleFirestoreError(err, OperationType.LIST, colPath);
-    }
-    throw err;
-  }
-  const refs = snap.docs.map((d) => {
-    markDocAsDeleted(d.id);
-    return d.ref;
-  });
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
-    const batch = writeBatch(db);
-    refs.slice(i, i + CHUNK_SIZE).forEach((r) => batch.delete(r));
-    try {
-      await batch.commit();
-    } catch (err) {
-      if (isPermissionError(err)) {
-        handleFirestoreError(err, OperationType.DELETE, colPath);
-      }
-      throw err;
-    }
-  }
+  return true;
 }
 
 async function deleteSingleDocFromBackend(
@@ -1800,60 +1250,31 @@ async function deleteSingleDocFromBackend(
     storage.set(storageKey, filtered);
   }
 
-  if (activeProvider !== "supabase" && activeProvider !== "firestore") {
+  if (activeProvider !== "supabase") {
     currentSyncStatus = {
       ...currentSyncStatus,
-      lastError:
-        currentSyncStatus.lastError || "Database belum terhubung untuk menghapus dokumen.",
+      lastError: currentSyncStatus.lastError || "Supabase belum terhubung untuk menghapus dokumen.",
     };
     notifySyncStatus();
     return false;
   }
 
-  currentSyncStatus = {
-    ...currentSyncStatus,
-    pendingCount: currentSyncStatus.pendingCount + 1,
-    lastError: null,
-  };
-  notifySyncStatus();
+  beginPendingWrite();
+  let writeError: string | null = null;
+  let ok = false;
 
   try {
-    if (activeProvider === "supabase") {
-      await apiRequest(`/api/db/doc/${storageKey}/${encodeURIComponent(id)}`, {
-        method: "DELETE",
-      });
-    } else {
-      const colPath = FIRESTORE_PATHS[storageKey] || storageKey;
-      try {
-        await deleteDoc(doc(db, colPath, id));
-      } catch (err) {
-        if (isPermissionError(err)) {
-          handleFirestoreError(err, OperationType.DELETE, `${colPath}/${id}`);
-        }
-        throw err;
-      }
-    }
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      lastSavedAt: Date.now(),
-      lastError: null,
-      quotaExceeded: false,
-    };
-    notifySyncStatus();
+    await apiRequest(`/api/db/doc/${storageKey}/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    ok = true;
     return true;
   } catch (err: any) {
-    const quota = isQuotaError(err);
-    const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
-    console.warn(`Gagal menghapus ${storageKey}/${id} di ${providerLabel}:`, err?.message || err);
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      quotaExceeded: quota,
-      lastError: `Gagal menghapus di server ${providerLabel} (${storageKey}): ${err?.message || err}`,
-    };
-    notifySyncStatus();
+    console.warn(`Gagal menghapus ${storageKey}/${id} di Supabase:`, err?.message || err);
+    writeError = `Gagal menghapus di server Supabase (${storageKey}): ${err?.message || err}`;
     return false;
+  } finally {
+    endPendingWrite({ saved: ok, error: writeError });
   }
 }
 
@@ -1862,55 +1283,34 @@ async function deleteAllDocsFromBackend(storageKey: string): Promise<boolean> {
   existing.forEach((item) => item?.id && markDocAsDeleted(item.id));
   storage.set(storageKey, []);
 
-  if (activeProvider !== "supabase" && activeProvider !== "firestore") {
+  if (activeProvider !== "supabase") {
     currentSyncStatus = {
       ...currentSyncStatus,
-      lastError:
-        currentSyncStatus.lastError || "Database belum terhubung untuk menghapus data.",
+      lastError: currentSyncStatus.lastError || "Supabase belum terhubung untuk menghapus data.",
     };
     notifySyncStatus();
     return false;
   }
 
-  currentSyncStatus = {
-    ...currentSyncStatus,
-    pendingCount: currentSyncStatus.pendingCount + 1,
-    lastError: null,
-  };
-  notifySyncStatus();
+  beginPendingWrite();
+  let writeError: string | null = null;
+  let ok = false;
 
   try {
-    if (activeProvider === "supabase") {
-      await apiRequest(`/api/db/collection/${storageKey}`, { method: "DELETE" });
-    } else {
-      await deleteAllFirestoreDocs(storageKey);
-    }
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      lastSavedAt: Date.now(),
-      lastError: null,
-      quotaExceeded: false,
-    };
-    notifySyncStatus();
+    await apiRequest(`/api/db/collection/${storageKey}`, { method: "DELETE", timeoutMs: 25000 });
+    ok = true;
     return true;
   } catch (err: any) {
-    const quota = isQuotaError(err);
-    const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
-    console.warn(`Gagal mengosongkan ${storageKey} di ${providerLabel}:`, err?.message || err);
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      quotaExceeded: quota,
-      lastError: `Gagal menghapus data di server ${providerLabel} (${storageKey}): ${err?.message || err}`,
-    };
-    notifySyncStatus();
+    console.warn(`Gagal mengosongkan ${storageKey} di Supabase:`, err?.message || err);
+    writeError = `Gagal menghapus data di server Supabase (${storageKey}): ${err?.message || err}`;
     return false;
+  } finally {
+    endPendingWrite({ saved: ok, error: writeError });
   }
 }
 
 // ------------------------------------------------------------------------
-// INITIAL PROBE & PROVIDER SWITCHER: SUPABASE (DELTA) OR CLOUD FIRESTORE
+// PURE SUPABASE INITIAL PROBE & POLLING LOOP
 // ------------------------------------------------------------------------
 
 let supabasePollStarted = false;
@@ -1919,14 +1319,15 @@ function getPollDelayMs(): number {
   switch (syncMode) {
     case "portal-login":
     case "student-login":
-      return 30000;
+      return 45000;
     case "student":
-      return 15000;
+      return 25000;
     case "guru":
-      return 20000;
+      return 30000;
+    case "pengawas":
     case "staff":
     default:
-      return 12000;
+      return 18000;
   }
 }
 
@@ -1944,45 +1345,25 @@ function startSupabasePollingLoop() {
   scheduleNextPoll();
 }
 
-export async function setPreferredProvider(pref: ProviderPreference): Promise<void> {
-  try {
-    localStorage.setItem(PREFERRED_PROVIDER_STORAGE_KEY, pref);
-  } catch {
-    // ignore storage errors
-  }
-
-  if (pref === "firestore") {
-    activeProvider = "unconfigured";
-    currentSyncStatus = { ...currentSyncStatus, cloudReady: false, lastError: null };
-    notifySyncStatus();
-    startFirestoreEngine({ readOnly: false, reasonMessage: null });
-    return;
-  }
-
-  detachAllFirestoreListeners();
-  firestoreStarted = false;
-  firestoreLoadedKeys.clear();
+export async function setPreferredProvider(_pref?: string): Promise<void> {
   activeProvider = "unconfigured";
   currentSyncStatus = { ...currentSyncStatus, cloudReady: false, lastError: null, provider: "unconfigured" };
   notifySyncStatus();
   await probeBackendProvider(0);
 }
 
-/**
- * Safely uploads all locally cached data (or restored JSON backup) into the currently active database.
- */
 export async function pushAllLocalDataToActiveBackend(): Promise<{
   ok: boolean;
   uploadedCollections: number;
   totalDocs: number;
   error?: string;
 }> {
-  if (activeProvider !== "firestore" && activeProvider !== "supabase") {
+  if (activeProvider !== "supabase") {
     return {
       ok: false,
       uploadedCollections: 0,
       totalDocs: 0,
-      error: "Database belum terhubung. Tunggu koneksi aktif terlebih dahulu.",
+      error: "Database Supabase belum terhubung. Tunggu koneksi aktif terlebih dahulu.",
     };
   }
 
@@ -2004,66 +1385,44 @@ export async function pushAllLocalDataToActiveBackend(): Promise<{
   let uploadedCollections = 0;
   let totalDocs = 0;
 
-  try {
-    currentSyncStatus = { ...currentSyncStatus, pendingCount: currentSyncStatus.pendingCount + 1, lastError: null };
-    notifySyncStatus();
+  beginPendingWrite();
+  let writeError: string | null = null;
+  let didSave = false;
 
+  try {
     for (const entry of listEntries) {
       const cleaned = (entry.items || []).map((i) => cleanPayload(i)).filter((i) => Boolean(i && i.id));
       if (cleaned.length === 0) continue;
 
-      if (activeProvider === "supabase") {
-        await apiRequest(`/api/db/collection/${entry.key}`, {
-          method: "PUT",
-          body: JSON.stringify({ upserts: cleaned, deleteIds: [] }),
-        });
-      } else {
-        const colPath = FIRESTORE_PATHS[entry.key] || entry.key;
-        await writeFirestoreBatchOps(colPath, cleaned, []);
-      }
+      await apiRequest(`/api/db/collection/${entry.key}`, {
+        method: "PUT",
+        timeoutMs: 30000,
+        body: JSON.stringify({ upserts: cleaned, deleteIds: [] }),
+      });
       uploadedCollections++;
       totalDocs += cleaned.length;
     }
 
     const konfig = cleanPayload(getDB.konfig());
-    if (activeProvider === "supabase") {
-      await apiRequest(`/api/db/doc/konfig/sekolah`, {
-        method: "PUT",
-        body: JSON.stringify({ item: konfig }),
-      });
-    } else if (db) {
-      await setDoc(doc(db, "konfigurasi", "sekolah"), konfig);
-    }
+    await apiRequest(`/api/db/doc/konfig/sekolah`, {
+      method: "PUT",
+      body: JSON.stringify({ item: konfig }),
+    });
     uploadedCollections++;
     totalDocs++;
 
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      lastSavedAt: Date.now(),
-      lastError: null,
-    };
-    notifySyncStatus();
+    didSave = true;
     return { ok: true, uploadedCollections, totalDocs };
   } catch (err: any) {
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-      lastError: err?.message || String(err),
-    };
-    notifySyncStatus();
-    return { ok: false, uploadedCollections, totalDocs, error: err?.message || String(err) };
+    writeError = err?.message || String(err);
+    return { ok: false, uploadedCollections, totalDocs, error: writeError || undefined };
+  } finally {
+    endPendingWrite({ saved: didSave, error: writeError });
   }
 }
 
 async function probeBackendProvider(retryCount = 0): Promise<void> {
   if (typeof window === "undefined") return;
-
-  // Allow user/env to force Cloud Firestore directly without waiting on Supabase probes
-  if (getPreferredProvider() === "firestore") {
-    startFirestoreEngine({ readOnly: false, reasonMessage: null });
-    return;
-  }
 
   try {
     const controller = new AbortController();
@@ -2077,21 +1436,16 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
 
     const contentType = res.headers.get("content-type") || "";
     if (!contentType.includes("application/json")) {
-      if (getPreferredProvider() === "supabase") {
-        detachAllFirestoreListeners();
-        activeProvider = "supabase";
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          cloudReady: true,
-          provider: "supabase",
-          quotaExceeded: false,
-          lastError:
-            "Endpoint server /api/db/health tidak merespons JSON. Mode Hanya-Supabase aktif (Firestore dinonaktifkan).",
-        };
-        notifySyncStatus();
-        return;
-      }
-      startFirestoreEngine({ readOnly: false, reasonMessage: null });
+      activeProvider = "supabase";
+      supabaseErrorReason = "Endpoint /api/db/health tidak merespons JSON.";
+      currentSyncStatus = {
+        ...currentSyncStatus,
+        cloudReady: true,
+        provider: "supabase",
+        quotaExceeded: false,
+        lastError: "Endpoint server /api/db/health belum merespons JSON. Pastikan server berjalan normal lalu klik Sync.",
+      };
+      notifySyncStatus();
       return;
     }
 
@@ -2107,15 +1461,8 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
       activeSupabaseHost = health.host;
     }
 
-    if (health.provider === "firestore") {
-      supabaseFallbackReason = null;
-      startFirestoreEngine({ readOnly: false, reasonMessage: null });
-      return;
-    }
-
-    if (health.provider === "supabase" && health.configured && health.ok) {
-      supabaseFallbackReason = null;
-      detachAllFirestoreListeners();
+    if (health.configured && health.ok) {
+      supabaseErrorReason = null;
       activeProvider = "supabase";
       currentSyncStatus = {
         ...currentSyncStatus,
@@ -2130,42 +1477,19 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
       return;
     }
 
-    if (health.provider === "supabase" && !health.ok) {
-      supabaseFallbackReason = health.message || "Timeout menghubungi server Supabase";
-      if (getPreferredProvider() === "supabase") {
-        detachAllFirestoreListeners();
-        activeProvider = "supabase";
-        currentSyncStatus = {
-          ...currentSyncStatus,
-          cloudReady: true,
-          provider: "supabase",
-          quotaExceeded: false,
-          lastError: `Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} belum merespons (${supabaseFallbackReason}). Mode hanya-Supabase aktif; Firestore dinonaktifkan agar kuota aman.`,
-        };
-        notifySyncStatus();
-        startSupabasePollingLoop();
-        return;
-      }
-      console.warn("Supabase tidak aktif, beralih penuh ke Cloud Firestore:", health.message);
-      startFirestoreEngine({ readOnly: false, reasonMessage: supabaseFallbackReason });
-      return;
-    }
-
-    supabaseFallbackReason = null;
-    if (getPreferredProvider() === "supabase") {
-      detachAllFirestoreListeners();
-      activeProvider = "supabase";
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        cloudReady: true,
-        provider: "supabase",
-        quotaExceeded: false,
-        lastError: "Supabase belum terkonfigurasi. Tambahkan SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Secrets/Vercel.",
-      };
-      notifySyncStatus();
-      return;
-    }
-    startFirestoreEngine({ readOnly: false, reasonMessage: null });
+    supabaseErrorReason = health.message || "Timeout menghubungi server Supabase";
+    activeProvider = "supabase";
+    currentSyncStatus = {
+      ...currentSyncStatus,
+      cloudReady: true,
+      provider: "supabase",
+      quotaExceeded: false,
+      lastError: health.configured
+        ? `Supabase${activeSupabaseHost ? ` (${activeSupabaseHost})` : ""} belum merespons (${supabaseErrorReason}). Klik Sync setelah Supabase siap.`
+        : "Supabase belum terkonfigurasi. Tambahkan SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Secrets/Vercel.",
+    };
+    notifySyncStatus();
+    startSupabasePollingLoop();
   } catch {
     if (retryCount < 1) {
       setTimeout(() => {
@@ -2175,22 +1499,17 @@ async function probeBackendProvider(retryCount = 0): Promise<void> {
       }, 1500);
       return;
     }
-    if (getPreferredProvider() === "supabase") {
-      detachAllFirestoreListeners();
-      activeProvider = "supabase";
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        cloudReady: true,
-        provider: "supabase",
-        quotaExceeded: false,
-        lastError:
-          "Server Supabase belum merespons. Mode hanya-Supabase aktif (Firestore tetap nonaktif); klik Sinkronkan Ulang setelah Supabase siap.",
-      };
-      notifySyncStatus();
-      startSupabasePollingLoop();
-      return;
-    }
-    startFirestoreEngine({ readOnly: false, reasonMessage: null });
+    supabaseErrorReason = "Server Supabase belum merespons.";
+    activeProvider = "supabase";
+    currentSyncStatus = {
+      ...currentSyncStatus,
+      cloudReady: true,
+      provider: "supabase",
+      quotaExceeded: false,
+      lastError: "Server Supabase sementara belum merespons. Klik Sync untuk mencoba kembali.",
+    };
+    notifySyncStatus();
+    startSupabasePollingLoop();
   }
 }
 
@@ -2223,27 +1542,17 @@ export async function seedDefaultDataToFirebase() {
 
   for (const entry of entries) {
     storage.set(entry.key, entry.items);
-    if (activeProvider === "supabase") {
-      await apiRequest(`/api/db/collection/${entry.key}`, {
-        method: "PUT",
-        body: JSON.stringify({ items: cleanPayload(entry.items) }),
-      });
-    } else if (activeProvider === "firestore") {
-      const colPath = FIRESTORE_PATHS[entry.key] || entry.key;
-      await deleteAllFirestoreDocs(entry.key);
-      await writeFirestoreBatchOps(colPath, entry.items, []);
-    }
+    await apiRequest(`/api/db/collection/${entry.key}`, {
+      method: "PUT",
+      body: JSON.stringify({ items: cleanPayload(entry.items) }),
+    });
   }
 
   storage.set("konfig", DEFAULT_KONFIGURASI);
-  if (activeProvider === "supabase") {
-    await apiRequest(`/api/db/doc/konfig/sekolah`, {
-      method: "PUT",
-      body: JSON.stringify({ item: cleanPayload(DEFAULT_KONFIGURASI) }),
-    });
-  } else if (activeProvider === "firestore") {
-    await setDoc(doc(db, "konfigurasi", "sekolah"), cleanPayload(DEFAULT_KONFIGURASI));
-  }
+  await apiRequest(`/api/db/doc/konfig/sekolah`, {
+    method: "PUT",
+    body: JSON.stringify({ item: cleanPayload(DEFAULT_KONFIGURASI) }),
+  });
   return true;
 }
 
@@ -2338,14 +1647,18 @@ export const setDB = {
     syncArrayToBackend("hasil", val, prev);
     return res;
   },
-  upsertHasil: (record: HasilUjian, replaceIds?: string[]) => upsertHasilRecord(record, replaceIds),
+  upsertHasil: (record: HasilUjian, replaceIds?: string[], opts?: { keepalive?: boolean }) =>
+    upsertHasilRecord(record, replaceIds, opts),
   konfig: (val: any) => {
     const res = storage.set("konfig", val);
     syncSingleDocToBackend("konfig", "sekolah", val);
     return res;
   },
 
-  deleteSession: (id: string) => deleteSingleDocFromBackend("sessions", id),
+  deleteSession: (id: string) => {
+    lastSyncedSessionHashes.delete(id);
+    return deleteSingleDocFromBackend("sessions", id);
+  },
   deleteKelas: (id: string) => deleteSingleDocFromBackend("kelas", id),
   deleteKelasAkademik: (id: string) => deleteSingleDocFromBackend("kelasAkademik", id),
   deleteMapel: (id: string) => deleteSingleDocFromBackend("mapel", id),
@@ -2369,47 +1682,31 @@ export const setDB = {
     const filtered = current.filter((h) => !ids.includes(h.id));
     storage.set("hasil", filtered);
 
-    if (activeProvider !== "supabase" && activeProvider !== "firestore") {
+    if (activeProvider !== "supabase") {
       currentSyncStatus = {
         ...currentSyncStatus,
-        lastError: currentSyncStatus.lastError || "Database belum terhubung.",
+        lastError: currentSyncStatus.lastError || "Supabase belum terhubung.",
       };
       notifySyncStatus();
       return false;
     }
 
-    currentSyncStatus = {
-      ...currentSyncStatus,
-      pendingCount: currentSyncStatus.pendingCount + 1,
-      lastError: null,
-    };
-    notifySyncStatus();
+    beginPendingWrite();
+    let writeError: string | null = null;
+    let ok = false;
+
     try {
-      if (activeProvider === "supabase") {
-        await apiRequest(`/api/db/doc/hasil/batch-delete`, {
-          method: "POST",
-          body: JSON.stringify({ ids }),
-        });
-      } else {
-        await writeFirestoreBatchOps("hasilUjian", [], ids);
-      }
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        lastSavedAt: Date.now(),
-        lastError: null,
-      };
-      notifySyncStatus();
+      await apiRequest(`/api/db/doc/hasil/batch-delete`, {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      });
+      ok = true;
       return true;
     } catch (err: any) {
-      const providerLabel = activeProvider === "supabase" ? "Supabase" : "Firestore";
-      currentSyncStatus = {
-        ...currentSyncStatus,
-        pendingCount: Math.max(0, currentSyncStatus.pendingCount - 1),
-        lastError: `Gagal menghapus hasil di ${providerLabel}: ${err?.message || err}`,
-      };
-      notifySyncStatus();
+      writeError = `Gagal menghapus hasil di Supabase: ${err?.message || err}`;
       return false;
+    } finally {
+      endPendingWrite({ saved: ok, error: writeError });
     }
   },
   deleteAllHasil: () => deleteAllDocsFromBackend("hasil"),
